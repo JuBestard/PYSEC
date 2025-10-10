@@ -1,18 +1,54 @@
+version: '3.8'
 services:
   cowrie:
-    image: ghcr.io/cowrie/cowrie:latest
+    image: cowrie/cowrie:latest
     container_name: cowrie
-    ports:
-      - "2222:2222"  # SSH émulé
-      - "2223:2223"  # Telnet émulé (si activé)
-    environment:
-      - COWRIE_TELNET_ENABLED=yes
     volumes:
-      - cowrie-etc:/cowrie/cowrie-git/etc
-      - cowrie-var:/cowrie/var
-    restart: unless-stopped
+      - ./cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg  # Ajouter ce volume
+    environment:
+      - COWRIE_OUTPUT_PROMETHEUS_ENABLED=yes
+      - COWRIE_OUTPUT_PROMETHEUS_PORT=9000
+    ports:
+      - "2222:2222"      # SSH honeypot
+      - "2223:2223"      # Telnet honeypot (éviter le port 23 qui nécessite root)
+      - "9000:9000"      # Prometheus metrics endpoint
+    networks:
+      - cowrie-net
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+    ports:
+      - "9090:9090"
+    depends_on:
+      - cowrie
+    networks:
+      - cowrie-net
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana-storage:/var/lib/grafana
+    depends_on:
+      - prometheus
+    networks:
+      - cowrie-net
+
+networks:
+  cowrie-net:
+    driver: bridge
 
 volumes:
-  cowrie-etc:
-  cowrie-var:
-
+  grafana-storage:

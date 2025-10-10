@@ -1,0 +1,8 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: 'cowrie'
+    static_configs:
+      - targets: ['cowrie:9000']  # Utiliser le port 9000
