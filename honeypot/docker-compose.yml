@@ -1,0 +1,18 @@
+services:
+  cowrie:
+    image: ghcr.io/cowrie/cowrie:latest
+    container_name: cowrie
+    ports:
+      - "2222:2222"  # SSH émulé
+      - "2223:2223"  # Telnet émulé (si activé)
+    environment:
+      - COWRIE_TELNET_ENABLED=yes
+    volumes:
+      - cowrie-etc:/cowrie/cowrie-git/etc
+      - cowrie-var:/cowrie/var
+    restart: unless-stopped
+
+volumes:
+  cowrie-etc:
+  cowrie-var:
+
