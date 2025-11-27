@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 NIDS - Network Intrusion Detection System for Cowrie Honeypot
-Docker-optimized version
+Docker-optimized version with packet blocking
 Detects: SSH/Telnet Brute force, Malicious commands, TCP SYN Flood, ICMP Flood, Connection Spam
+Blocks: Detected attackers using iptables
 """
 
 from email.mime.application import MIMEApplication
@@ -19,6 +20,7 @@ import sys
 import os
 from datetime import datetime
 import re
+import subprocess
 
 # ============== CONFIGURATION ==============
 CONFIG = {
@@ -30,21 +32,21 @@ CONFIG = {
     
     # Detection thresholds
     # Brute force
-    'SSH_BRUTEFORCE_LIMIT': 3,  # SSH attempts per minute (more sensitive)
-    'TELNET_BRUTEFORCE_LIMIT': 3,  # Telnet attempts per minute
-    'BRUTEFORCE_WINDOW': 60,  # 1 minute
+    'SSH_BRUTEFORCE_LIMIT': 3,
+    'TELNET_BRUTEFORCE_LIMIT': 3,
+    'BRUTEFORCE_WINDOW': 60,
     
-    'BRUTEFORCE_VOLUME_LIMIT': 15,  # Total attempts in 5 minutes (reduced)
-    'BRUTEFORCE_VOLUME_WINDOW': 300,  # 5 minutes
+    'BRUTEFORCE_VOLUME_LIMIT': 15,
+    'BRUTEFORCE_VOLUME_WINDOW': 300,
     
     # DoS attacks
-    'SYN_FLOOD_LIMIT': 30,  # SYN packets per 10 seconds (reduced)
+    'SYN_FLOOD_LIMIT': 30,
     'SYN_FLOOD_WINDOW': 10,
     
-    'ICMP_FLOOD_LIMIT': 20,  # ICMP packets per 10 seconds (reduced)
+    'ICMP_FLOOD_LIMIT': 20,
     'ICMP_FLOOD_WINDOW': 10,
     
-    'CONNECTION_SPAM_LIMIT': 10,  # Rapid connections per minute (reduced)
+    'CONNECTION_SPAM_LIMIT': 10,
     'CONNECTION_SPAM_WINDOW': 60,
     
     # Port scan
@@ -53,10 +55,15 @@ CONFIG = {
     
     # Active sessions
     'ACTIVE_SESSION_TIMEOUT': 300,
+
+    # Blocking
+    'BLOCK_DURATION': 600,  # 10 minutes in seconds
+    'AUTO_BLOCK_ATTACKS': ['SYN_FLOOD', 'ICMP_FLOOD', 'ConnectionSpam', 'PortScan'],
     
     # Logging
     'LOG_FILE': '/app/logs/nids_alerts.log',
-    'STATS_FILE': '/app/logs/nids_stats.json'
+    'STATS_FILE': '/app/logs/nids_stats.json',
+    'BLOCKED_IPS_FILE': '/app/logs/blocked_ips.json'
 }
 
 # Malicious command patterns
@@ -90,6 +97,176 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ============== IPTABLES BLOCKING FUNCTIONS ==============
+
+def init_iptables():
+    """Initialize iptables chain for NIDS blocking"""
+    try:
+        # Create custom chain for NIDS if it doesn't exist
+        subprocess.run(['iptables', '-N', 'NIDS_BLOCK'], 
+                      stderr=subprocess.DEVNULL, check=False)
+        
+        # Insert rule to jump to NIDS_BLOCK chain at the beginning of INPUT
+        # Check if rule already exists
+        result = subprocess.run(['iptables', '-C', 'INPUT', '-j', 'NIDS_BLOCK'],
+                              stderr=subprocess.DEVNULL, check=False)
+        if result.returncode != 0:
+            subprocess.run(['iptables', '-I', 'INPUT', '1', '-j', 'NIDS_BLOCK'], check=True)
+        
+        logger.info("✅ iptables NIDS_BLOCK chain initialized")
+        
+        # Load previously blocked IPs if they exist
+        load_blocked_ips()
+        
+    except Exception as e:
+        logger.error(f"Failed to initialize iptables: {e}")
+
+
+def block_ip(ip_address, reason, duration=None):
+    """Block an IP address using iptables"""
+    if duration is None:
+        duration = CONFIG['BLOCK_DURATION']
+    
+    try:
+        # Check if IP is already blocked
+        result = subprocess.run(
+            ['iptables', '-C', 'NIDS_BLOCK', '-s', ip_address, '-j', 'DROP'],
+            stderr=subprocess.DEVNULL,
+            check=False
+        )
+        
+        if result.returncode == 0:
+            logger.debug(f"IP {ip_address} is already blocked")
+            return False
+        
+        # Add DROP rule
+        subprocess.run(
+            ['iptables', '-A', 'NIDS_BLOCK', '-s', ip_address, '-j', 'DROP'],
+            check=True
+        )
+        
+        expiry_time = time.time() + duration
+        state.blocked_ips[ip_address] = {
+            'reason': reason,
+            'blocked_at': datetime.now().isoformat(),
+            'expiry': expiry_time
+        }
+        
+        logger.warning(f"🚫 BLOCKED IP: {ip_address} - Reason: {reason} - Duration: {duration}s")
+        save_blocked_ips()
+        
+        return True
+        
+    except subprocess.CalledProcessError as e:
+        logger.error(f"Failed to block IP {ip_address}: {e}")
+        return False
+    except Exception as e:
+        logger.error(f"Error blocking IP {ip_address}: {e}")
+        return False
+
+
+def unblock_ip(ip_address):
+    """Unblock an IP address"""
+    try:
+        # Remove DROP rule
+        subprocess.run(
+            ['iptables', '-D', 'NIDS_BLOCK', '-s', ip_address, '-j', 'DROP'],
+            check=True
+        )
+        
+        if ip_address in state.blocked_ips:
+            del state.blocked_ips[ip_address]
+        
+        logger.info(f"🔓 UNBLOCKED IP: {ip_address}")
+        save_blocked_ips()
+        
+        return True
+        
+    except subprocess.CalledProcessError:
+        # Rule might not exist
+        if ip_address in state.blocked_ips:
+            del state.blocked_ips[ip_address]
+        return False
+    except Exception as e:
+        logger.error(f"Error unblocking IP {ip_address}: {e}")
+        return False
+
+
+def check_expired_blocks():
+    """Check and remove expired blocks"""
+    current_time = time.time()
+    expired_ips = []
+    
+    for ip, info in state.blocked_ips.items():
+        if current_time >= info['expiry']:
+            expired_ips.append(ip)
+    
+    for ip in expired_ips:
+        unblock_ip(ip)
+
+
+def save_blocked_ips():
+    """Save blocked IPs to file"""
+    try:
+        with open(CONFIG['BLOCKED_IPS_FILE'], 'w') as f:
+            json.dump(state.blocked_ips, f, indent=2)
+    except Exception as e:
+        logger.error(f"Failed to save blocked IPs: {e}")
+
+
+def load_blocked_ips():
+    """Load previously blocked IPs and restore iptables rules"""
+    try:
+        if os.path.exists(CONFIG['BLOCKED_IPS_FILE']):
+            with open(CONFIG['BLOCKED_IPS_FILE'], 'r') as f:
+                blocked_ips = json.load(f)
+            
+            current_time = time.time()
+            restored = 0
+            expired = 0
+            
+            for ip, info in blocked_ips.items():
+                if current_time < info['expiry']:
+                    # Re-add iptables rule
+                    subprocess.run(
+                        ['iptables', '-A', 'NIDS_BLOCK', '-s', ip, '-j', 'DROP'],
+                        stderr=subprocess.DEVNULL,
+                        check=False
+                    )
+                    state.blocked_ips[ip] = info
+                    restored += 1
+                else:
+                    expired += 1
+            
+            if restored > 0:
+                logger.info(f"✅ Restored {restored} blocked IPs from previous session")
+            if expired > 0:
+                logger.info(f"⏰ Skipped {expired} expired blocks")
+                
+    except Exception as e:
+        logger.error(f"Failed to load blocked IPs: {e}")
+
+
+def cleanup_iptables():
+    """Clean up iptables rules on exit"""
+    try:
+        # Flush NIDS_BLOCK chain
+        subprocess.run(['iptables', '-F', 'NIDS_BLOCK'], 
+                      stderr=subprocess.DEVNULL, check=False)
+        
+        # Remove jump to NIDS_BLOCK
+        subprocess.run(['iptables', '-D', 'INPUT', '-j', 'NIDS_BLOCK'],
+                      stderr=subprocess.DEVNULL, check=False)
+        
+        # Delete NIDS_BLOCK chain
+        subprocess.run(['iptables', '-X', 'NIDS_BLOCK'],
+                      stderr=subprocess.DEVNULL, check=False)
+        
+        logger.info("✅ iptables rules cleaned up")
+    except Exception as e:
+        logger.error(f"Failed to cleanup iptables: {e}")
+
+
 # ============== GLOBAL STATE ==============
 class DetectionState:
     def __init__(self):
@@ -112,14 +289,17 @@ class DetectionState:
         self.connection_spam = defaultdict(list)
         
         # Active sessions tracking
-        self.active_sessions = {}  # {(src_ip, dst_port): last_activity_time}
+        self.active_sessions = {}
         
         # Port scan detection
         self.portscan_attempts = defaultdict(set)
         self.portscan_timestamps = defaultdict(list)
         
-        # Command detection (from packet payloads)
+        # Command detection
         self.malicious_commands = defaultdict(list)
+        
+        # Blocked IPs
+        self.blocked_ips = {}  # {ip: {reason, blocked_at, expiry}}
         
         # Statistics
         self.stats = {
@@ -133,12 +313,13 @@ class DetectionState:
             'malicious_commands_detected': 0,
             'active_sessions_detected': 0,
             'portscan_detected': 0,
+            'ips_blocked': 0,
             'start_time': datetime.now().isoformat(),
             'alerts': []
         }
         
-        # Blacklist for detected attackers
-        self.blacklist = {}  # IP -> expiry timestamp
+        # Blacklist for detected attackers (tracking only)
+        self.blacklist = {}
         
         # Last stats save time
         self.last_stats_save = time.time()
@@ -151,9 +332,7 @@ state = DetectionState()
 # ============== DETECTION FUNCTIONS ==============
 
 def detect_ssh_bruteforce(packet):
-    """
-    Detect SSH brute force attempts
-    """
+    """Detect SSH brute force attempts"""
     if not (IP in packet and TCP in packet):
         return None
     
@@ -162,18 +341,13 @@ def detect_ssh_bruteforce(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Only monitor SSH ports
     if port_dst not in CONFIG['SSH_PORTS']:
         return None
     
-    # Check for SYN flag (connection attempt)
-    if packet[TCP].flags & 0x02:  # SYN flag
+    if packet[TCP].flags & 0x02:
         state.ssh_bruteforce_attempts[ip_src].append(current_time)
-        
-        # Also add to volume tracking
         state.bruteforce_volume[ip_src].append(current_time)
         
-        # Clean old attempts outside 1 minute window
         state.ssh_bruteforce_attempts[ip_src] = [
             t for t in state.ssh_bruteforce_attempts[ip_src]
             if current_time - t <= CONFIG['BRUTEFORCE_WINDOW']
@@ -181,14 +355,9 @@ def detect_ssh_bruteforce(packet):
         
         attempts_count = len(state.ssh_bruteforce_attempts[ip_src])
         
-        # Debug logging
-        if attempts_count > 0 and attempts_count % 2 == 0:
-            logger.debug(f"SSH tracking: {ip_src} has {attempts_count} attempts in last minute")
-        
-        # Check if threshold exceeded
         if attempts_count > CONFIG['SSH_BRUTEFORCE_LIMIT']:
             last_alert_time = state.alerted_ips[ip_src]['ssh_bruteforce']
-            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+            if current_time - last_alert_time < 15:
                 return None
             
             alert = create_alert(
@@ -209,9 +378,7 @@ def detect_ssh_bruteforce(packet):
 
 
 def detect_telnet_bruteforce(packet):
-    """
-    Detect Telnet brute force attempts
-    """
+    """Detect Telnet brute force attempts"""
     if not (IP in packet and TCP in packet):
         return None
     
@@ -220,18 +387,13 @@ def detect_telnet_bruteforce(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Only monitor Telnet ports
     if port_dst not in CONFIG['TELNET_PORTS']:
         return None
     
-    # Check for SYN flag (connection attempt)
-    if packet[TCP].flags & 0x02:  # SYN flag
+    if packet[TCP].flags & 0x02:
         state.telnet_bruteforce_attempts[ip_src].append(current_time)
-        
-        # Also add to volume tracking
         state.bruteforce_volume[ip_src].append(current_time)
         
-        # Clean old attempts outside 1 minute window
         state.telnet_bruteforce_attempts[ip_src] = [
             t for t in state.telnet_bruteforce_attempts[ip_src]
             if current_time - t <= CONFIG['BRUTEFORCE_WINDOW']
@@ -239,14 +401,9 @@ def detect_telnet_bruteforce(packet):
         
         attempts_count = len(state.telnet_bruteforce_attempts[ip_src])
         
-        # Debug logging
-        if attempts_count > 0 and attempts_count % 2 == 0:
-            logger.debug(f"Telnet tracking: {ip_src} has {attempts_count} attempts in last minute")
-        
-        # Check if threshold exceeded
         if attempts_count > CONFIG['TELNET_BRUTEFORCE_LIMIT']:
             last_alert_time = state.alerted_ips[ip_src]['telnet_bruteforce']
-            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+            if current_time - last_alert_time < 15:
                 return None
             
             alert = create_alert(
@@ -267,9 +424,7 @@ def detect_telnet_bruteforce(packet):
 
 
 def detect_bruteforce_volume(packet):
-    """
-    Detect high volume of brute force attempts (SSH + Telnet combined)
-    """
+    """Detect high volume of brute force attempts"""
     if not (IP in packet and TCP in packet):
         return None
     
@@ -278,7 +433,6 @@ def detect_bruteforce_volume(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Clean old attempts outside 5 minute window
     state.bruteforce_volume[ip_src] = [
         t for t in state.bruteforce_volume[ip_src]
         if current_time - t <= CONFIG['BRUTEFORCE_VOLUME_WINDOW']
@@ -286,7 +440,6 @@ def detect_bruteforce_volume(packet):
     
     attempts_count = len(state.bruteforce_volume[ip_src])
     
-    # Check if threshold exceeded
     if attempts_count > CONFIG['BRUTEFORCE_VOLUME_LIMIT']:
         last_alert_time = state.alerted_ips[ip_src]['bruteforce_volume']
         if current_time - last_alert_time < 60:
@@ -310,9 +463,7 @@ def detect_bruteforce_volume(packet):
 
 
 def detect_syn_flood(packet):
-    """
-    Detect TCP SYN Flood attacks
-    """
+    """Detect TCP SYN Flood attacks"""
     if not (IP in packet and TCP in packet):
         return None
     
@@ -321,11 +472,9 @@ def detect_syn_flood(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Only count SYN packets
-    if packet[TCP].flags & 0x02:  # SYN flag
+    if packet[TCP].flags & 0x02:
         state.syn_flood_packets[ip_src].append(current_time)
         
-        # Clean old packets
         state.syn_flood_packets[ip_src] = [
             t for t in state.syn_flood_packets[ip_src]
             if current_time - t <= CONFIG['SYN_FLOOD_WINDOW']
@@ -333,10 +482,9 @@ def detect_syn_flood(packet):
         
         packet_count = len(state.syn_flood_packets[ip_src])
         
-        # Check threshold
         if packet_count >= CONFIG['SYN_FLOOD_LIMIT']:
             last_alert_time = state.alerted_ips[ip_src]['syn_flood']
-            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+            if current_time - last_alert_time < 15:
                 return None
             
             alert = create_alert(
@@ -347,6 +495,11 @@ def detect_syn_flood(packet):
                 port_dst=port_dst,
                 details=f"{packet_count} SYN packets in {CONFIG['SYN_FLOOD_WINDOW']}s - TCP SYN Flood detected (threshold: {CONFIG['SYN_FLOOD_LIMIT']})"
             )
+            
+            # Auto-block SYN flood attackers
+            if 'SYN_FLOOD' in CONFIG['AUTO_BLOCK_ATTACKS']:
+                block_ip(ip_src, 'SYN_FLOOD', CONFIG['BLOCK_DURATION'])
+                state.stats['ips_blocked'] += 1
             
             state.syn_flood_packets[ip_src] = []
             state.alerted_ips[ip_src]['syn_flood'] = current_time
@@ -359,9 +512,7 @@ def detect_syn_flood(packet):
 
 
 def detect_icmp_flood(packet):
-    """
-    Detect ICMP Flood attacks
-    """
+    """Detect ICMP Flood attacks"""
     if not (IP in packet and ICMP in packet):
         return None
     
@@ -371,7 +522,6 @@ def detect_icmp_flood(packet):
     
     state.icmp_flood_packets[ip_src].append(current_time)
     
-    # Clean old packets
     state.icmp_flood_packets[ip_src] = [
         t for t in state.icmp_flood_packets[ip_src]
         if current_time - t <= CONFIG['ICMP_FLOOD_WINDOW']
@@ -379,7 +529,6 @@ def detect_icmp_flood(packet):
     
     packet_count = len(state.icmp_flood_packets[ip_src])
     
-    # Check threshold
     if packet_count >= CONFIG['ICMP_FLOOD_LIMIT']:
         last_alert_time = state.alerted_ips[ip_src]['icmp_flood']
         if current_time - last_alert_time < 30:
@@ -394,6 +543,11 @@ def detect_icmp_flood(packet):
             details=f"{packet_count} ICMP packets in {CONFIG['ICMP_FLOOD_WINDOW']}s - ICMP Flood detected (threshold: {CONFIG['ICMP_FLOOD_LIMIT']})"
         )
         
+        # Auto-block ICMP flood attackers
+        if 'ICMP_FLOOD' in CONFIG['AUTO_BLOCK_ATTACKS']:
+            block_ip(ip_src, 'ICMP_FLOOD', CONFIG['BLOCK_DURATION'])
+            state.stats['ips_blocked'] += 1
+        
         state.icmp_flood_packets[ip_src] = []
         state.alerted_ips[ip_src]['icmp_flood'] = current_time
         state.blacklist[ip_src] = current_time + 600
@@ -405,9 +559,7 @@ def detect_icmp_flood(packet):
 
 
 def detect_connection_spam(packet):
-    """
-    Detect rapid connection spam (many quick connect/disconnect cycles)
-    """
+    """Detect rapid connection spam"""
     if not (IP in packet and TCP in packet):
         return None
     
@@ -416,15 +568,12 @@ def detect_connection_spam(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Only monitor our honeypot ports
     if port_dst not in CONFIG['ALL_MONITORED_PORTS']:
         return None
     
-    # Track all connection attempts (SYN packets)
-    if packet[TCP].flags & 0x02:  # SYN flag
+    if packet[TCP].flags & 0x02:
         state.connection_spam[ip_src].append(current_time)
         
-        # Clean old attempts
         state.connection_spam[ip_src] = [
             t for t in state.connection_spam[ip_src]
             if current_time - t <= CONFIG['CONNECTION_SPAM_WINDOW']
@@ -432,10 +581,9 @@ def detect_connection_spam(packet):
         
         connection_count = len(state.connection_spam[ip_src])
         
-        # Check threshold
         if connection_count >= CONFIG['CONNECTION_SPAM_LIMIT']:
             last_alert_time = state.alerted_ips[ip_src]['connection_spam']
-            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+            if current_time - last_alert_time < 15:
                 return None
             
             alert = create_alert(
@@ -447,6 +595,11 @@ def detect_connection_spam(packet):
                 details=f"{connection_count} rapid connections in {CONFIG['CONNECTION_SPAM_WINDOW']}s - Connection spam detected (threshold: {CONFIG['CONNECTION_SPAM_LIMIT']})"
             )
             
+            # Auto-block connection spam attackers
+            if 'ConnectionSpam' in CONFIG['AUTO_BLOCK_ATTACKS']:
+                block_ip(ip_src, 'ConnectionSpam', CONFIG['BLOCK_DURATION'])
+                state.stats['ips_blocked'] += 1
+            
             state.alerted_ips[ip_src]['connection_spam'] = current_time
             state.blacklist[ip_src] = current_time + 300
             state.stats['connection_spam_detected'] += 1
@@ -457,16 +610,13 @@ def detect_connection_spam(packet):
 
 
 def detect_malicious_commands(packet):
-    """
-    Detect malicious commands in packet payloads
-    """
+    """Detect malicious commands in packet payloads"""
     if not (IP in packet and TCP in packet and Raw in packet):
         return None
     
     try:
         payload = packet[Raw].load.decode('utf-8', errors='ignore')
         
-        # Check for malicious patterns
         for pattern, description in MALICIOUS_PATTERNS:
             if re.search(pattern, payload, re.IGNORECASE):
                 ip_src = packet[IP].src
@@ -474,12 +624,10 @@ def detect_malicious_commands(packet):
                 port_dst = packet[TCP].dport
                 current_time = time.time()
                 
-                # Avoid spam
                 last_alert_time = state.alerted_ips[ip_src]['malicious_command']
-                if current_time - last_alert_time < 5:  # Alert every 5 seconds for commands
+                if current_time - last_alert_time < 5:
                     return None
                 
-                # Truncate payload for display
                 payload_preview = payload[:100].replace('\n', ' ').replace('\r', '')
                 
                 alert = create_alert(
@@ -496,17 +644,14 @@ def detect_malicious_commands(packet):
                 
                 return alert
                 
-    except Exception as e:
-        # Silently ignore decode errors
+    except Exception:
         pass
     
     return None
 
 
 def detect_active_session(packet):
-    """
-    Detect active sessions on the honeypot
-    """
+    """Detect active sessions on the honeypot"""
     if not (IP in packet and TCP in packet):
         return None
     
@@ -515,20 +660,17 @@ def detect_active_session(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Only monitor our ports
     if port_dst not in CONFIG['ALL_MONITORED_PORTS']:
         return None
     
-    # Check for established connection (ACK flag without SYN)
-    if (packet[TCP].flags & 0x10) and not (packet[TCP].flags & 0x02):  # ACK without SYN
+    if (packet[TCP].flags & 0x10) and not (packet[TCP].flags & 0x02):
         session_key = (ip_src, port_dst)
         
-        # Only alert for new sessions
         if session_key not in state.active_sessions:
             state.active_sessions[session_key] = current_time
             
             last_alert_time = state.alerted_ips[ip_src]['active_session']
-            if current_time - last_alert_time < 5:  # Alert every 5 seconds for new sessions
+            if current_time - last_alert_time < 5:
                 return None
             
             service = 'SSH' if port_dst in CONFIG['SSH_PORTS'] else 'Telnet'
@@ -547,10 +689,8 @@ def detect_active_session(packet):
             
             return alert
         else:
-            # Update last activity
             state.active_sessions[session_key] = current_time
     
-    # Clean up inactive sessions
     inactive_sessions = [
         key for key, last_time in state.active_sessions.items()
         if current_time - last_time > CONFIG['ACTIVE_SESSION_TIMEOUT']
@@ -562,9 +702,7 @@ def detect_active_session(packet):
 
 
 def detect_portscan(packet):
-    """
-    Detect port scanning activity
-    """
+    """Detect port scanning activity"""
     if not (IP in packet and TCP in packet):
         return None
     
@@ -572,17 +710,14 @@ def detect_portscan(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Track unique ports accessed
     state.portscan_attempts[ip_src].add(port_dst)
     state.portscan_timestamps[ip_src].append(current_time)
     
-    # Clean old timestamps
     state.portscan_timestamps[ip_src] = [
         t for t in state.portscan_timestamps[ip_src]
         if current_time - t <= CONFIG['PORTSCAN_WINDOW']
     ]
     
-    # Check if threshold exceeded
     unique_ports = len(state.portscan_attempts[ip_src])
     if unique_ports >= CONFIG['PORTSCAN_LIMIT']:
         last_alert_time = state.alerted_ips[ip_src]['portscan']
@@ -598,7 +733,11 @@ def detect_portscan(packet):
             details=f"{unique_ports} unique ports scanned in {CONFIG['PORTSCAN_WINDOW']}s (threshold: {CONFIG['PORTSCAN_LIMIT']})"
         )
         
-        # Reset
+        # Auto-block port scanners
+        if 'PortScan' in CONFIG['AUTO_BLOCK_ATTACKS']:
+            block_ip(ip_src, 'PortScan', CONFIG['BLOCK_DURATION'])
+            state.stats['ips_blocked'] += 1
+        
         state.portscan_attempts[ip_src] = set()
         state.portscan_timestamps[ip_src] = []
         state.alerted_ips[ip_src]['portscan'] = current_time
@@ -622,7 +761,6 @@ def create_alert(alert_type, severity, ip_src, ip_dst, port_dst, details):
         'details': details
     }
     
-    # Format log message
     severity_emoji = {
         'warning': '⚠️',
         'high': '🔴',
@@ -630,13 +768,10 @@ def create_alert(alert_type, severity, ip_src, ip_dst, port_dst, details):
     }
     emoji = severity_emoji.get(severity, '⚠️')
     
-    # Log alert
     logger.warning(f"{emoji} ALERT [{severity.upper()}]: {alert_type} from {ip_src} - {details}")
     
-    # Store in statistics
     state.stats['alerts'].append(alert)
     
-    # Write to log file
     try:
         with open(CONFIG['LOG_FILE'], 'a') as f:
             f.write(json.dumps(alert) + '\n')
@@ -649,7 +784,6 @@ def create_alert(alert_type, severity, ip_src, ip_dst, port_dst, details):
 def save_stats():
     """Periodically save statistics to file"""
     try:
-        # Count current tracking data
         ssh_tracking = sum(len(v) for v in state.ssh_bruteforce_attempts.values())
         telnet_tracking = sum(len(v) for v in state.telnet_bruteforce_attempts.values())
         
@@ -658,6 +792,7 @@ def save_stats():
             'uptime_seconds': (datetime.now() - datetime.fromisoformat(state.stats['start_time'])).total_seconds(),
             'active_sessions_count': len(state.active_sessions),
             'blacklisted_ips': len(state.blacklist),
+            'blocked_ips_count': len(state.blocked_ips),
             'currently_tracking': {
                 'ssh_attempts': ssh_tracking,
                 'telnet_attempts': telnet_tracking,
@@ -675,6 +810,7 @@ def save_stats():
                 'malicious_commands_detected': state.stats['malicious_commands_detected'],
                 'active_sessions_detected': state.stats['active_sessions_detected'],
                 'portscan_detected': state.stats['portscan_detected'],
+                'ips_blocked': state.stats['ips_blocked'],
                 'total_alerts': len(state.stats['alerts'])
             },
             'detection_thresholds': {
@@ -692,7 +828,7 @@ def save_stats():
         with open(CONFIG['STATS_FILE'], 'w') as f:
             json.dump(stats_data, f, indent=2)
             
-        logger.info(f"📊 Stats saved - Active sessions: {len(state.active_sessions)}, Total alerts: {len(state.stats['alerts'])}, SSH tracking: {ssh_tracking}, Telnet tracking: {telnet_tracking}")
+        logger.info(f"📊 Stats saved - Active: {len(state.active_sessions)}, Blocked: {len(state.blocked_ips)}, Alerts: {len(state.stats['alerts'])}")
     except Exception as e:
         logger.error(f"Failed to save stats: {e}")
 
@@ -703,21 +839,21 @@ def packet_handler(packet):
     """Main packet processing function"""
     state.stats['total_packets'] += 1
     
-    # Don't blacklist - we want to detect all attacks continuously
-    # The attack script keeps running, we should keep detecting
+    # Check for expired blocks periodically
+    if state.stats['total_packets'] % 100 == 0:
+        check_expired_blocks()
+    
     if IP in packet:
         ip_src = packet[IP].src
-        # Clean expired blacklist entries but don't block packets
         if ip_src in state.blacklist:
             if time.time() >= state.blacklist[ip_src]:
                 del state.blacklist[ip_src]
                 logger.info(f"🔓 IP {ip_src} removed from blacklist")
     
-    # Run all detection functions - don't stop after first alert
     try:
         alerts = []
         
-        # Critical attacks
+        # Critical attacks (with auto-blocking)
         alert = detect_syn_flood(packet)
         if alert:
             alerts.append(alert)
@@ -752,7 +888,7 @@ def packet_handler(packet):
         if alert:
             alerts.append(alert)
         
-        # Reconnaissance
+        # Reconnaissance (with auto-blocking)
         alert = detect_portscan(packet)
         if alert:
             alerts.append(alert)
@@ -769,17 +905,16 @@ def packet_handler(packet):
     except Exception as e:
         logger.error(f"Error in packet processing: {e}", exc_info=True)
 
+
 def envoyer_email_gmail():
     expediteur = os.getenv('MAIL_ADDRESS')
     mot_de_passe = os.getenv('MAIL_PASSWORD')
-    # Read cipher key from env and convert to bytes
     cle_chiffrement = os.getenv('CIPHER_KEY').encode('utf-8')
-    destinataire = "mathias.filliol@epita.fr"
+    destinataire = "mivopo2615@httpsu.com"
     body = "Veuillez trouver ci-joint le rapport du NIDS."
     serveur_smtp = "smtp.gmail.com"
     port = 587
 
-    # Validate required environment variables
     if not expediteur or not mot_de_passe or not cle_chiffrement:
         logger.error("Missing required environment variables: MAIL_ADDRESS, MAIL_PASSWORD, or CIPHER_KEY")
         return
@@ -805,14 +940,15 @@ def envoyer_email_gmail():
     except Exception as e:
         print(f"Erreur: {e}")
 
+
 def chiffrer_bytes(filename, key):
     """Chiffre le contenu d'un fichier en bytes."""
     fernet = Fernet(key)
     with open(filename, 'rb') as file:
         original = file.read()
-        print("ORIGINAL" + str(original))
     encrypted = fernet.encrypt(original)
     return encrypted
+
 
 # ============== MAIN PROGRAM ==============
 
@@ -822,31 +958,38 @@ def print_banner():
 ╔═══════════════════════════════════════════════════════════╗
 ║           NIDS - Network Intrusion Detection System      ║
 ║                   🛡️  Cowrie Honeypot                    ║
-║                  Enhanced Detection Suite                ║
+║             Enhanced Detection Suite + Blocking          ║
 ╚═══════════════════════════════════════════════════════════╝
     """
     print(banner)
     print(f"[*] Interface: {CONFIG['INTERFACE']}")
     print(f"[*] SSH Ports: {CONFIG['SSH_PORTS']}")
     print(f"[*] Telnet Ports: {CONFIG['TELNET_PORTS']}")
+    print(f"[*] Block Duration: {CONFIG['BLOCK_DURATION']}s")
+    print(f"[*] Auto-block: {', '.join(CONFIG['AUTO_BLOCK_ATTACKS'])}")
     print("\n🎯 Detection Capabilities:")
     print(f"    1. SSH Brute Force      : >{CONFIG['SSH_BRUTEFORCE_LIMIT']} attempts/minute")
     print(f"    2. Telnet Brute Force   : >{CONFIG['TELNET_BRUTEFORCE_LIMIT']} attempts/minute")
     print(f"    3. Brute Force Volume   : >{CONFIG['BRUTEFORCE_VOLUME_LIMIT']} attempts/5min")
-    print(f"    4. TCP SYN Flood        : {CONFIG['SYN_FLOOD_LIMIT']} packets/{CONFIG['SYN_FLOOD_WINDOW']}s")
-    print(f"    5. ICMP Flood           : {CONFIG['ICMP_FLOOD_LIMIT']} packets/{CONFIG['ICMP_FLOOD_WINDOW']}s")
-    print(f"    6. Connection Spam      : {CONFIG['CONNECTION_SPAM_LIMIT']} connections/{CONFIG['CONNECTION_SPAM_WINDOW']}s")
+    print(f"    4. TCP SYN Flood        : {CONFIG['SYN_FLOOD_LIMIT']} packets/{CONFIG['SYN_FLOOD_WINDOW']}s [AUTO-BLOCK]")
+    print(f"    5. ICMP Flood           : {CONFIG['ICMP_FLOOD_LIMIT']} packets/{CONFIG['ICMP_FLOOD_WINDOW']}s [AUTO-BLOCK]")
+    print(f"    6. Connection Spam      : {CONFIG['CONNECTION_SPAM_LIMIT']} connections/{CONFIG['CONNECTION_SPAM_WINDOW']}s [AUTO-BLOCK]")
     print(f"    7. Malicious Commands   : Pattern matching in payloads")
     print(f"    8. Active Sessions      : Real-time session tracking")
-    print(f"    9. Port Scanning        : {CONFIG['PORTSCAN_LIMIT']} ports/{CONFIG['PORTSCAN_WINDOW']}s")
+    print(f"    9. Port Scanning        : {CONFIG['PORTSCAN_LIMIT']} ports/{CONFIG['PORTSCAN_WINDOW']}s [AUTO-BLOCK]")
     print(f"\n[*] Log file: {CONFIG['LOG_FILE']}")
     print(f"[*] Stats file: {CONFIG['STATS_FILE']}")
+    print(f"[*] Blocked IPs file: {CONFIG['BLOCKED_IPS_FILE']}")
     print("="*60 + "\n")
 
 
 def main():
     """Main function"""
     print_banner()
+    
+    # Initialize iptables
+    init_iptables()
+    
     logger.info("✅ NIDS started successfully")
     
     try:
@@ -863,11 +1006,13 @@ def main():
     except KeyboardInterrupt:
         logger.info("\n\n🛑 NIDS stopped by signal")
         save_stats()
+        cleanup_iptables()
         logger.info(f"Final statistics saved to {CONFIG['STATS_FILE']}")
         
     except Exception as e:
         logger.error(f"Fatal error: {e}", exc_info=True)
         save_stats()
+        cleanup_iptables()
         sys.exit(1)
 
 
