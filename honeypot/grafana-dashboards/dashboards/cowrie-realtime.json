@@ -379,8 +379,7 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "continuous-RdYlGn",
-                  "reverse": true
+                  "mode": "continuous-RdYlGr"
                 }
               }
             ]
