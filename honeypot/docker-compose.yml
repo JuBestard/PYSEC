@@ -1,9 +1,7 @@
-version: '3.8'
-
 services:
   # ========== COWRIE HONEYPOT ==========
   cowrie:
-    image: cowrie/cowrie:latest
+    image: cowrie/cowrie@sha256:304d61d97c11a5ae3cad8d466219fb76603e1384bce3cc4a7539c0f8458ed726
     container_name: cowrie
     hostname: honeypot
     ports:
@@ -23,7 +21,7 @@ services:
 
   # ========== PROMETHEUS ==========
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus@sha256:49214755b6153f90a597adcbff0252cc61069f8ab69ce8411285cd4a560e8038
     container_name: prometheus
     ports:
       - "9090:9090"
@@ -46,7 +44,7 @@ services:
 
   # ========== GRAFANA ==========
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana@sha256:70d9599b186ce287be0d2c5ba9a78acb2e86c1a68c9c41449454d0fc3eeb84e8
     container_name: grafana
     ports:
       - "3000:3000"
@@ -66,7 +64,7 @@ services:
 
   # ========== NODE EXPORTER (optionnel - métriques système) ==========
   node-exporter:
-    image: prom/node-exporter:latest
+    image: prom/node-exporter@sha256:3ac34ce007accad95afed72149e0d2b927b7e42fd1c866149b945b84737c62c3
     container_name: node-exporter
     command:
       - '--path.procfs=/host/proc'

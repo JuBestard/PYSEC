@@ -1,63 +1,79 @@
 groups:
   - name: cowrie_attacks
-    interval: 30s
+    interval: 15s  # Évaluation toutes les 15 secondes
     rules:
-      # Bruteforce détecté
+      # ========== BRUTEFORCE ==========
       - alert: SSHBruteForce
-        expr: rate(cowrie_login_attempts_total[5m]) > 10
-        for: 2m
+        expr: sum(increase(cowrie_login_attempts_total[1m])) > 5
+        for: 30s
         labels:
           severity: warning
+          type: bruteforce
         annotations:
-          summary: "Bruteforce SSH détecté"
-          description: "Plus de 10 tentatives/min"
+          summary: "Attaque bruteforce SSH détectée"
+          description: "{{ $value | humanize }} tentatives/seconde"
 
-      # Session active (quelqu'un est connecté!)
+      # ========== VOLUME DE BRUTEFORCE ==========
+      - alert: HighBruteForceVolume
+        expr: sum(increase(cowrie_login_attempts_total[5m])) > 20
+        for: 1m
+        labels:
+          severity: warning
+          type: bruteforce_volume
+        annotations:
+          summary: "Volume élevé de tentatives de bruteforce"
+          description: "{{ $value }} tentatives dans les 5 dernières minutes"
+
+      # ========== SESSION ACTIVE ==========
       - alert: ActiveSession
         expr: cowrie_sessions_active > 0
-        for: 30s
-        labels:
-          severity: high
-        annotations:
-          summary: "⚠️ Session active sur le honeypot"
-          description: "{{ $value }} session(s) active(s)"
-
-      # Commande exécutée
-      - alert: CommandExecuted
-        expr: increase(cowrie_command_total[5m]) > 0
-        for: 30s
-        labels:
-          severity: warning
-        annotations:
-          summary: "Commande exécutée"
-          description: "{{ $value }} commande(s) dans les 5 dernières minutes"
-
-      # Téléchargement
-      - alert: FileDownloaded
-        expr: increase(cowrie_file_download_bytes_total[5m]) > 0
         for: 10s
         labels:
-          severity: critical
+          severity: high
+          type: active_connection
         annotations:
-          summary: "🔴 Téléchargement détecté"
-          description: "{{ $value }} bytes téléchargés"
+          summary: "⚠️ Session active sur le honeypot"
+          description: "{{ $value }} session(s) actuellement active(s)"
 
-      # Nouvelles IPs
-      - alert: NewIPsSeen
-        expr: increase(cowrie_source_ip_cardinality[1h]) > 5
-        for: 5m
+      # ========== COMMANDE EXÉCUTÉE ==========
+      - alert: CommandExecuted
+        expr: count(increase(cowrie_command_total[1m])) > 0
+        for: 10s
         labels:
-          severity: info
+          severity: warning
+          type: command_execution
         annotations:
-          summary: "Nouvelles IPs détectées"
-          description: "{{ $value }} nouvelles IPs dans la dernière heure"
+          summary: "Commande exécutée sur le honeypot"
+          description: "{{ $value }} commande(s) dans la dernière minute"
 
-      # Attaque DoS suspectée
+
+      # ========== COMMANDES SUSPECTES ==========
+      - alert: SuspiciousCommand
+        expr: |
+          count(increase(
+            cowrie_command_total{
+              command=~".*wget.*|.*curl.*|.*nc.*|.*bash -i.*|.*/dev/tcp.*"
+            }[2m]
+          )) > 0
+        for: 10s
+        labels:
+          severity: high
+          type: malicious_command
+        annotations:
+          summary: "Commande suspecte détectée"
+          description: "Commande potentiellement malveillante exécutée"
+
+      # ========== HAUTE ACTIVITÉ ==========
       - alert: HighConnectionRate
-        expr: rate(cowrie_sessions_total[1m]) > 20
+        expr: increase(cowrie_sessions_total[1m]) > 10
         for: 30s
         labels:
           severity: critical
+          type: dos_suspected
         annotations:
-          summary: "Taux de connexion anormal"
-          description: "{{ $value }} sessions/seconde"
+          summary: "Taux de connexion anormalement élevé"
+          description: "{{ $value | humanize }} sessions/seconde - Possible DoS"
+
+      
+
+     

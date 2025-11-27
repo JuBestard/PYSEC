@@ -11,7 +11,7 @@ TARGET_IP = "127.0.0.1"
 TARGET_PORT = 2222
 
 # Credentials communes pour bruteforce
-USERS = ["root", "admin", "user", "test", "oracle", "ubuntu", "pi", "postgres", "mysql"]
+USERS = ["root", "admin", "user", "test", "oracle", "ubuntu", "pi", "postgres", "mysql2", "oracle2", "ubuntu2", "pi2", "postgres2", "mysql2"]
 PASSWORDS = ["123456", "password", "admin", "root", "letmein", "test", "qwerty", 
              "12345678", "111111", "password123", "admin123"]
 
@@ -123,9 +123,6 @@ def ssh_bruteforce(num_attempts=30):
         except Exception as e:
             log(f"Erreur inattendue: {str(e)}", "FAIL")
         
-        # Délai aléatoire entre les tentatives
-        time.sleep(random.uniform(0.5, 2))
-    
     return False
 
 
@@ -192,49 +189,6 @@ def execute_malicious_commands():
     log("Impossible de se connecter pour exécuter des commandes", "FAIL")
     return False
 
-
-def port_scan(start_port=1, end_port=100):
-    """
-    Scan de ports TCP (SYN scan avec Scapy)
-    Détecte les ports ouverts
-    """
-    log(f"Démarrage scan de ports {start_port}-{end_port}", "SCAN")
-    stats["scans_performed"] += 1
-    
-    open_ports = []
-    ports_to_scan = random.sample(range(start_port, end_port + 1), min(20, end_port - start_port + 1))
-    
-    try:
-        for port in ports_to_scan:
-            try:
-                # SYN scan avec Scapy
-                pkt = IP(dst=TARGET_IP)/TCP(dport=port, flags="S")
-                resp = sr1(pkt, timeout=1, verbose=0)
-                
-                if resp and resp.haslayer(TCP):
-                    if resp.getlayer(TCP).flags == 0x12:  # SYN-ACK
-                        open_ports.append(port)
-                        log(f"Port {port} OUVERT", "SUCCESS")
-                        # Envoyer RST pour fermer proprement
-                        rst = IP(dst=TARGET_IP)/TCP(dport=port, flags="R")
-                        send(rst, verbose=0)
-                    elif resp.getlayer(TCP).flags == 0x14:  # RST-ACK
-                        pass  # Port fermé
-                
-            except Exception as e:
-                log(f"Erreur scan port {port}: {str(e)}", "FAIL")
-            
-            time.sleep(0.1)
-        
-        log(f"Scan terminé: {len(open_ports)} ports ouverts trouvés", "INFO")
-        return open_ports
-        
-    except PermissionError:
-        log("Erreur: Privilèges root requis pour le scan SYN (utilisez sudo)", "FAIL")
-        return []
-    except Exception as e:
-        log(f"Erreur lors du scan: {str(e)}", "FAIL")
-        return []
 
 
 def tcp_syn_flood(duration=10, packets_per_second=100):
@@ -333,13 +287,11 @@ def random_attack_sequence():
     attack_types = [
         ("bruteforce", ssh_bruteforce),
         ("command_exec", execute_malicious_commands),
-        ("port_scan", lambda: port_scan(1, 1024)),
         ("syn_flood", lambda: tcp_syn_flood(5, 50)),
         ("icmp_flood", lambda: icmp_flood(3, 30)),
         ("connection_spam", lambda: connection_spam(15))
     ]
     
-    # Sélectionne 2-4 types d'attaques aléatoires
     num_attacks = random.randint(2, 4)
     selected_attacks = random.sample(attack_types, num_attacks)
     
@@ -380,7 +332,6 @@ def main():
     """Fonction principale"""
     print_banner()
     
-    # Vérifier si on a les privilèges root pour Scapy
     if sys.platform != "win32":
         import os
         if os.geteuid() != 0:
@@ -402,14 +353,9 @@ def main():
             
             random_attack_sequence()
             
-            # Affiche les stats toutes les 5 vagues
             if wave_count % 5 == 0:
                 print_statistics()
             
-            # Pause entre les vagues
-            pause = random.uniform(5, 15)
-            log(f"⏸️  Pause de {pause:.1f}s avant la prochaine vague...\n", "INFO")
-            time.sleep(pause)
             
     except KeyboardInterrupt:
         log("\n\n🛑 Arrêt demandé par l'utilisateur", "INFO")
