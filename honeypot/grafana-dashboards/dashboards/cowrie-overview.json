@@ -28,7 +28,7 @@
           "calcs": ["lastNotNull"]
         },
         "orientation": "auto",
-        "textMode": "value_and_name",
+        "textMode": "value",
         "colorMode": "background",
         "graphMode": "area"
       },
@@ -65,7 +65,7 @@
           "calcs": ["lastNotNull"]
         },
         "orientation": "auto",
-        "textMode": "value_and_name",
+        "textMode": "value",
         "colorMode": "background",
         "graphMode": "area"
       },
@@ -103,7 +103,7 @@
           "calcs": ["lastNotNull"]
         },
         "orientation": "auto",
-        "textMode": "value_and_name",
+        "textMode": "value",
         "colorMode": "background",
         "graphMode": "area"
       },
@@ -141,7 +141,7 @@
           "calcs": ["lastNotNull"]
         },
         "orientation": "auto",
-        "textMode": "value_and_name",
+        "textMode": "value",
         "colorMode": "background",
         "graphMode": "area"
       },

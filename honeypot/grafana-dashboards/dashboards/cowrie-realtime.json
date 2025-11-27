@@ -19,7 +19,8 @@
       "targets": [
         {
           "expr": "cowrie_sessions_active",
-          "refId": "A"
+          "refId": "A",
+          "legendFormat": ""
         }
       ],
       "options": {
@@ -115,24 +116,53 @@
     },
     {
       "id": 3,
-      "type": "logs",
+      "type": "table",
       "title": "Dernières Alertes en Direct",
       "gridPos": {"h": 10, "w": 12, "x": 0, "y": 16},
       "targets": [
         {
-          "expr": "{job=\"cowrie\"}",
-          "refId": "A"
+          "expr": "sort_desc(topk(10, cowrie_sessions_total))",
+          "refId": "A",
+          "format": "table",
+          "instant": true,
+          "legendFormat": ""
         }
       ],
       "options": {
-        "showTime": true,
-        "showLabels": true,
-        "showCommonLabels": false,
-        "wrapLogMessage": true,
-        "prettifyLogMessage": false,
-        "enableLogDetails": true,
-        "dedupStrategy": "none",
-        "sortOrder": "Descending"
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "src_ip"},
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "IP Source"
+              }
+            ]
+          },
+          {
+            "matcher": {"id": "byName", "options": "Value"},
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Sessions"
+              }
+            ]
+          }
+        ]
       }
     },
     {
@@ -145,7 +175,8 @@
           "expr": "topk(10, sum by (username) (increase(cowrie_login_attempts_total[30s])))",
           "refId": "A",
           "format": "table",
-          "instant": true
+          "instant": true,
+          "legendFormat": ""
         }
       ],
       "options": {
@@ -169,7 +200,7 @@
             "properties": [
               {
                 "id": "displayName",
-                "value": "👤 Utilisateur"
+                "value": "Utilisateur"
               }
             ]
           },
@@ -207,7 +238,8 @@
       "targets": [
         {
           "expr": "sum(rate(cowrie_login_attempts_total[1m])) * 60",
-          "refId": "A"
+          "refId": "A",
+          "legendFormat": ""
         }
       ],
       "options": {
@@ -238,12 +270,13 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "⚡ Événements/Seconde",
+      "title": "Événements/Seconde",
       "gridPos": {"h": 8, "w": 8, "x": 8, "y": 26},
       "targets": [
         {
-          "expr": "sum(rate(cowrie_sessions_total[10s]))",
-          "refId": "A"
+          "expr": "sum(rate(cowrie_sessions_total[1m])) or sum(rate(cowrie_login_attempts_total[1m])) or vector(0)",
+          "refId": "A",
+          "legendFormat": ""
         }
       ],
       "options": {
@@ -252,7 +285,7 @@
           "calcs": ["lastNotNull"]
         },
         "orientation": "auto",
-        "textMode": "value_and_name",
+        "textMode": "value",
         "colorMode": "background",
         "graphMode": "area"
       },
@@ -283,7 +316,8 @@
       "targets": [
         {
           "expr": "count(ALERTS{alertstate=\"firing\"})",
-          "refId": "A"
+          "refId": "A",
+          "legendFormat": ""
         }
       ],
       "options": {
@@ -292,7 +326,7 @@
           "calcs": ["lastNotNull"]
         },
         "orientation": "auto",
-        "textMode": "value_and_name",
+        "textMode": "value",
         "colorMode": "background",
         "graphMode": "none"
       },
@@ -333,7 +367,8 @@
           "expr": "topk(20, sum by (command) (increase(cowrie_command_total[1m])))",
           "refId": "A",
           "format": "table",
-          "instant": true
+          "instant": true,
+          "legendFormat": ""
         }
       ],
       "options": {
