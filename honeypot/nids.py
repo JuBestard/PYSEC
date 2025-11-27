@@ -2,10 +2,10 @@
 """
 NIDS - Network Intrusion Detection System for Cowrie Honeypot
 Docker-optimized version
-Detects: Brute force, DoS attacks, Port scans
+Detects: SSH/Telnet Brute force, Malicious commands, TCP SYN Flood, ICMP Flood, Connection Spam
 """
 
-from scapy.all import sniff, IP, TCP, ICMP
+from scapy.all import sniff, IP, TCP, ICMP, Raw
 from collections import defaultdict
 import time
 import json
@@ -13,26 +13,63 @@ import logging
 import sys
 import os
 from datetime import datetime
+import re
 
 # ============== CONFIGURATION ==============
 CONFIG = {
-    # Network monitoring - eth0 is the default Docker interface
+    # Network monitoring
     'INTERFACE': 'eth0',
-    'MONITORED_PORTS': [2222, 2223, 22, 23],  # SSH and Telnet ports
+    'SSH_PORTS': [22, 2222],
+    'TELNET_PORTS': [23, 2223],
+    'ALL_MONITORED_PORTS': [22, 2222, 23, 2223],
     
     # Detection thresholds
-    'BRUTEFORCE_LIMIT': 10,  # Number of connections
-    'BRUTEFORCE_WINDOW': 60,  # seconds
-    'DOS_LIMIT': 100,  # packets per second
-    'DOS_WINDOW': 10,  # seconds
-    'PORTSCAN_LIMIT': 15,  # unique ports
-    'PORTSCAN_WINDOW': 60,  # seconds
+    # Brute force
+    'SSH_BRUTEFORCE_LIMIT': 3,  # SSH attempts per minute (more sensitive)
+    'TELNET_BRUTEFORCE_LIMIT': 3,  # Telnet attempts per minute
+    'BRUTEFORCE_WINDOW': 60,  # 1 minute
+    
+    'BRUTEFORCE_VOLUME_LIMIT': 15,  # Total attempts in 5 minutes (reduced)
+    'BRUTEFORCE_VOLUME_WINDOW': 300,  # 5 minutes
+    
+    # DoS attacks
+    'SYN_FLOOD_LIMIT': 30,  # SYN packets per 10 seconds (reduced)
+    'SYN_FLOOD_WINDOW': 10,
+    
+    'ICMP_FLOOD_LIMIT': 20,  # ICMP packets per 10 seconds (reduced)
+    'ICMP_FLOOD_WINDOW': 10,
+    
+    'CONNECTION_SPAM_LIMIT': 10,  # Rapid connections per minute (reduced)
+    'CONNECTION_SPAM_WINDOW': 60,
+    
+    # Port scan
+    'PORTSCAN_LIMIT': 15,
+    'PORTSCAN_WINDOW': 60,
+    
+    # Active sessions
+    'ACTIVE_SESSION_TIMEOUT': 300,
     
     # Logging
     'LOG_FILE': '/app/logs/nids_alerts.log',
-    'REPORT_FILE': '/app/logs/nids_daily_report.json',
     'STATS_FILE': '/app/logs/nids_stats.json'
 }
+
+# Malicious command patterns
+MALICIOUS_PATTERNS = [
+    (r'wget.*http', 'wget download'),
+    (r'curl.*http', 'curl download'),
+    (r'nc\s+-e', 'netcat reverse shell'),
+    (r'/bin/(ba)?sh', 'shell execution'),
+    (r'python.*socket', 'python reverse shell'),
+    (r'cat\s+/etc/(passwd|shadow)', 'password file access'),
+    (r'chmod.*\+x', 'making file executable'),
+    (r'/dev/tcp/', 'bash reverse shell'),
+    (r'bash\s+-i', 'interactive bash'),
+    (r'eval\(', 'code evaluation'),
+    (r'base64.*decode', 'base64 encoded payload'),
+    (r'rm\s+-rf', 'destructive command'),
+    (r'(wget|curl).*\|.*(sh|bash)', 'download and execute'),
+]
 
 # Ensure log directory exists
 os.makedirs('/app/logs', exist_ok=True)
@@ -51,38 +88,67 @@ logger = logging.getLogger(__name__)
 # ============== GLOBAL STATE ==============
 class DetectionState:
     def __init__(self):
-        # Brute force detection
-        self.bruteforce_attempts = defaultdict(list)
+        # SSH Brute force detection
+        self.ssh_bruteforce_attempts = defaultdict(list)
         
-        # DoS detection
-        self.dos_packets = defaultdict(list)
+        # Telnet Brute force detection
+        self.telnet_bruteforce_attempts = defaultdict(list)
+        
+        # High volume brute force (combined SSH + Telnet)
+        self.bruteforce_volume = defaultdict(list)
+        
+        # SYN Flood detection
+        self.syn_flood_packets = defaultdict(list)
+        
+        # ICMP Flood detection
+        self.icmp_flood_packets = defaultdict(list)
+        
+        # Connection Spam detection
+        self.connection_spam = defaultdict(list)
+        
+        # Active sessions tracking
+        self.active_sessions = {}  # {(src_ip, dst_port): last_activity_time}
         
         # Port scan detection
         self.portscan_attempts = defaultdict(set)
         self.portscan_timestamps = defaultdict(list)
         
+        # Command detection (from packet payloads)
+        self.malicious_commands = defaultdict(list)
+        
         # Statistics
         self.stats = {
             'total_packets': 0,
-            'bruteforce_detected': 0,
-            'dos_detected': 0,
+            'ssh_bruteforce_detected': 0,
+            'telnet_bruteforce_detected': 0,
+            'bruteforce_volume_detected': 0,
+            'syn_flood_detected': 0,
+            'icmp_flood_detected': 0,
+            'connection_spam_detected': 0,
+            'malicious_commands_detected': 0,
+            'active_sessions_detected': 0,
             'portscan_detected': 0,
             'start_time': datetime.now().isoformat(),
             'alerts': []
         }
         
-        # Blacklist for detected attackers (temporary)
+        # Blacklist for detected attackers
         self.blacklist = {}  # IP -> expiry timestamp
         
         # Last stats save time
         self.last_stats_save = time.time()
+        
+        # Track alerted IPs to avoid spam
+        self.alerted_ips = defaultdict(lambda: defaultdict(float))
 
 state = DetectionState()
 
 # ============== DETECTION FUNCTIONS ==============
 
-def detect_bruteforce(packet):
-    """Detect SSH/Telnet brute force attempts"""
+def detect_ssh_bruteforce(packet):
+    """
+    Detect SSH brute force attempts
+    """
     if not (IP in packet and TCP in packet):
         return None
     
@@ -91,84 +157,409 @@ def detect_bruteforce(packet):
     port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Only monitor specified ports
-    if port_dst not in CONFIG['MONITORED_PORTS']:
+    # Only monitor SSH ports
+    if port_dst not in CONFIG['SSH_PORTS']:
         return None
     
     # Check for SYN flag (connection attempt)
     if packet[TCP].flags & 0x02:  # SYN flag
-        state.bruteforce_attempts[ip_src].append(current_time)
+        state.ssh_bruteforce_attempts[ip_src].append(current_time)
         
-        # Clean old attempts outside time window
-        state.bruteforce_attempts[ip_src] = [
-            t for t in state.bruteforce_attempts[ip_src]
+        # Also add to volume tracking
+        state.bruteforce_volume[ip_src].append(current_time)
+        
+        # Clean old attempts outside 1 minute window
+        state.ssh_bruteforce_attempts[ip_src] = [
+            t for t in state.ssh_bruteforce_attempts[ip_src]
             if current_time - t <= CONFIG['BRUTEFORCE_WINDOW']
         ]
         
+        attempts_count = len(state.ssh_bruteforce_attempts[ip_src])
+        
+        # Debug logging
+        if attempts_count > 0 and attempts_count % 2 == 0:
+            logger.debug(f"SSH tracking: {ip_src} has {attempts_count} attempts in last minute")
+        
         # Check if threshold exceeded
-        if len(state.bruteforce_attempts[ip_src]) >= CONFIG['BRUTEFORCE_LIMIT']:
+        if attempts_count > CONFIG['SSH_BRUTEFORCE_LIMIT']:
+            last_alert_time = state.alerted_ips[ip_src]['ssh_bruteforce']
+            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+                return None
+            
             alert = create_alert(
-                alert_type='BRUTEFORCE',
+                alert_type='SSHBruteForce',
+                severity='warning',
                 ip_src=ip_src,
                 ip_dst=ip_dst,
                 port_dst=port_dst,
-                details=f"{len(state.bruteforce_attempts[ip_src])} attempts in {CONFIG['BRUTEFORCE_WINDOW']}s"
+                details=f"{attempts_count} SSH login attempts in last minute (threshold: {CONFIG['SSH_BRUTEFORCE_LIMIT']})"
             )
             
-            # Reset counter and add to blacklist
-            state.bruteforce_attempts[ip_src] = []
-            state.blacklist[ip_src] = current_time + 300  # Block for 5 minutes
-            state.stats['bruteforce_detected'] += 1
+            state.alerted_ips[ip_src]['ssh_bruteforce'] = current_time
+            state.stats['ssh_bruteforce_detected'] += 1
             
             return alert
     
     return None
 
 
-def detect_dos(packet):
-    """Detect DoS attacks (SYN flood, ICMP flood)"""
-    if not (IP in packet):
+def detect_telnet_bruteforce(packet):
+    """
+    Detect Telnet brute force attempts
+    """
+    if not (IP in packet and TCP in packet):
         return None
     
     ip_src = packet[IP].src
+    ip_dst = packet[IP].dst
+    port_dst = packet[TCP].dport
     current_time = time.time()
     
-    # Count all packets from this IP
-    state.dos_packets[ip_src].append(current_time)
+    # Only monitor Telnet ports
+    if port_dst not in CONFIG['TELNET_PORTS']:
+        return None
     
-    # Clean old packets
-    state.dos_packets[ip_src] = [
-        t for t in state.dos_packets[ip_src]
-        if current_time - t <= CONFIG['DOS_WINDOW']
+    # Check for SYN flag (connection attempt)
+    if packet[TCP].flags & 0x02:  # SYN flag
+        state.telnet_bruteforce_attempts[ip_src].append(current_time)
+        
+        # Also add to volume tracking
+        state.bruteforce_volume[ip_src].append(current_time)
+        
+        # Clean old attempts outside 1 minute window
+        state.telnet_bruteforce_attempts[ip_src] = [
+            t for t in state.telnet_bruteforce_attempts[ip_src]
+            if current_time - t <= CONFIG['BRUTEFORCE_WINDOW']
+        ]
+        
+        attempts_count = len(state.telnet_bruteforce_attempts[ip_src])
+        
+        # Debug logging
+        if attempts_count > 0 and attempts_count % 2 == 0:
+            logger.debug(f"Telnet tracking: {ip_src} has {attempts_count} attempts in last minute")
+        
+        # Check if threshold exceeded
+        if attempts_count > CONFIG['TELNET_BRUTEFORCE_LIMIT']:
+            last_alert_time = state.alerted_ips[ip_src]['telnet_bruteforce']
+            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+                return None
+            
+            alert = create_alert(
+                alert_type='TelnetBruteForce',
+                severity='warning',
+                ip_src=ip_src,
+                ip_dst=ip_dst,
+                port_dst=port_dst,
+                details=f"{attempts_count} Telnet login attempts in last minute (threshold: {CONFIG['TELNET_BRUTEFORCE_LIMIT']})"
+            )
+            
+            state.alerted_ips[ip_src]['telnet_bruteforce'] = current_time
+            state.stats['telnet_bruteforce_detected'] += 1
+            
+            return alert
+    
+    return None
+
+
+def detect_bruteforce_volume(packet):
+    """
+    Detect high volume of brute force attempts (SSH + Telnet combined)
+    """
+    if not (IP in packet and TCP in packet):
+        return None
+    
+    ip_src = packet[IP].src
+    ip_dst = packet[IP].dst
+    port_dst = packet[TCP].dport
+    current_time = time.time()
+    
+    # Clean old attempts outside 5 minute window
+    state.bruteforce_volume[ip_src] = [
+        t for t in state.bruteforce_volume[ip_src]
+        if current_time - t <= CONFIG['BRUTEFORCE_VOLUME_WINDOW']
     ]
     
-    packet_count = len(state.dos_packets[ip_src])
+    attempts_count = len(state.bruteforce_volume[ip_src])
     
-    # Check threshold
-    if packet_count >= CONFIG['DOS_LIMIT']:
-        # Determine attack type
-        attack_type = 'SYN_FLOOD' if TCP in packet else 'ICMP_FLOOD' if ICMP in packet else 'DOS'
+    # Check if threshold exceeded
+    if attempts_count > CONFIG['BRUTEFORCE_VOLUME_LIMIT']:
+        last_alert_time = state.alerted_ips[ip_src]['bruteforce_volume']
+        if current_time - last_alert_time < 60:
+            return None
         
         alert = create_alert(
-            alert_type=attack_type,
+            alert_type='HighBruteForceVolume',
+            severity='warning',
             ip_src=ip_src,
-            ip_dst=packet[IP].dst if IP in packet else 'N/A',
-            port_dst=packet[TCP].dport if TCP in packet else 0,
-            details=f"{packet_count} packets in {CONFIG['DOS_WINDOW']}s"
+            ip_dst=ip_dst,
+            port_dst=port_dst,
+            details=f"{attempts_count} total attempts (SSH+Telnet) in last 5 minutes (threshold: {CONFIG['BRUTEFORCE_VOLUME_LIMIT']})"
         )
         
-        # Reset counter and blacklist
-        state.dos_packets[ip_src] = []
-        state.blacklist[ip_src] = current_time + 600  # Block for 10 minutes
-        state.stats['dos_detected'] += 1
+        state.alerted_ips[ip_src]['bruteforce_volume'] = current_time
+        state.stats['bruteforce_volume_detected'] += 1
         
         return alert
     
     return None
 
 
+def detect_syn_flood(packet):
+    """
+    Detect TCP SYN Flood attacks
+    """
+    if not (IP in packet and TCP in packet):
+        return None
+    
+    ip_src = packet[IP].src
+    ip_dst = packet[IP].dst
+    port_dst = packet[TCP].dport
+    current_time = time.time()
+    
+    # Only count SYN packets
+    if packet[TCP].flags & 0x02:  # SYN flag
+        state.syn_flood_packets[ip_src].append(current_time)
+        
+        # Clean old packets
+        state.syn_flood_packets[ip_src] = [
+            t for t in state.syn_flood_packets[ip_src]
+            if current_time - t <= CONFIG['SYN_FLOOD_WINDOW']
+        ]
+        
+        packet_count = len(state.syn_flood_packets[ip_src])
+        
+        # Check threshold
+        if packet_count >= CONFIG['SYN_FLOOD_LIMIT']:
+            last_alert_time = state.alerted_ips[ip_src]['syn_flood']
+            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+                return None
+            
+            alert = create_alert(
+                alert_type='SYN_FLOOD',
+                severity='critical',
+                ip_src=ip_src,
+                ip_dst=ip_dst,
+                port_dst=port_dst,
+                details=f"{packet_count} SYN packets in {CONFIG['SYN_FLOOD_WINDOW']}s - TCP SYN Flood detected (threshold: {CONFIG['SYN_FLOOD_LIMIT']})"
+            )
+            
+            state.syn_flood_packets[ip_src] = []
+            state.alerted_ips[ip_src]['syn_flood'] = current_time
+            state.blacklist[ip_src] = current_time + 600
+            state.stats['syn_flood_detected'] += 1
+            
+            return alert
+    
+    return None
+
+
+def detect_icmp_flood(packet):
+    """
+    Detect ICMP Flood attacks
+    """
+    if not (IP in packet and ICMP in packet):
+        return None
+    
+    ip_src = packet[IP].src
+    ip_dst = packet[IP].dst
+    current_time = time.time()
+    
+    state.icmp_flood_packets[ip_src].append(current_time)
+    
+    # Clean old packets
+    state.icmp_flood_packets[ip_src] = [
+        t for t in state.icmp_flood_packets[ip_src]
+        if current_time - t <= CONFIG['ICMP_FLOOD_WINDOW']
+    ]
+    
+    packet_count = len(state.icmp_flood_packets[ip_src])
+    
+    # Check threshold
+    if packet_count >= CONFIG['ICMP_FLOOD_LIMIT']:
+        last_alert_time = state.alerted_ips[ip_src]['icmp_flood']
+        if current_time - last_alert_time < 30:
+            return None
+        
+        alert = create_alert(
+            alert_type='ICMP_FLOOD',
+            severity='critical',
+            ip_src=ip_src,
+            ip_dst=ip_dst,
+            port_dst=0,
+            details=f"{packet_count} ICMP packets in {CONFIG['ICMP_FLOOD_WINDOW']}s - ICMP Flood detected (threshold: {CONFIG['ICMP_FLOOD_LIMIT']})"
+        )
+        
+        state.icmp_flood_packets[ip_src] = []
+        state.alerted_ips[ip_src]['icmp_flood'] = current_time
+        state.blacklist[ip_src] = current_time + 600
+        state.stats['icmp_flood_detected'] += 1
+        
+        return alert
+    
+    return None
+
+
+def detect_connection_spam(packet):
+    """
+    Detect rapid connection spam (many quick connect/disconnect cycles)
+    """
+    if not (IP in packet and TCP in packet):
+        return None
+    
+    ip_src = packet[IP].src
+    ip_dst = packet[IP].dst
+    port_dst = packet[TCP].dport
+    current_time = time.time()
+    
+    # Only monitor our honeypot ports
+    if port_dst not in CONFIG['ALL_MONITORED_PORTS']:
+        return None
+    
+    # Track all connection attempts (SYN packets)
+    if packet[TCP].flags & 0x02:  # SYN flag
+        state.connection_spam[ip_src].append(current_time)
+        
+        # Clean old attempts
+        state.connection_spam[ip_src] = [
+            t for t in state.connection_spam[ip_src]
+            if current_time - t <= CONFIG['CONNECTION_SPAM_WINDOW']
+        ]
+        
+        connection_count = len(state.connection_spam[ip_src])
+        
+        # Check threshold
+        if connection_count >= CONFIG['CONNECTION_SPAM_LIMIT']:
+            last_alert_time = state.alerted_ips[ip_src]['connection_spam']
+            if current_time - last_alert_time < 15:  # Alert every 15 seconds
+                return None
+            
+            alert = create_alert(
+                alert_type='ConnectionSpam',
+                severity='critical',
+                ip_src=ip_src,
+                ip_dst=ip_dst,
+                port_dst=port_dst,
+                details=f"{connection_count} rapid connections in {CONFIG['CONNECTION_SPAM_WINDOW']}s - Connection spam detected (threshold: {CONFIG['CONNECTION_SPAM_LIMIT']})"
+            )
+            
+            state.alerted_ips[ip_src]['connection_spam'] = current_time
+            state.blacklist[ip_src] = current_time + 300
+            state.stats['connection_spam_detected'] += 1
+            
+            return alert
+    
+    return None
+
+
+def detect_malicious_commands(packet):
+    """
+    Detect malicious commands in packet payloads
+    """
+    if not (IP in packet and TCP in packet and Raw in packet):
+        return None
+    
+    try:
+        payload = packet[Raw].load.decode('utf-8', errors='ignore')
+        
+        # Check for malicious patterns
+        for pattern, description in MALICIOUS_PATTERNS:
+            if re.search(pattern, payload, re.IGNORECASE):
+                ip_src = packet[IP].src
+                ip_dst = packet[IP].dst
+                port_dst = packet[TCP].dport
+                current_time = time.time()
+                
+                # Avoid spam
+                last_alert_time = state.alerted_ips[ip_src]['malicious_command']
+                if current_time - last_alert_time < 5:  # Alert every 5 seconds for commands
+                    return None
+                
+                # Truncate payload for display
+                payload_preview = payload[:100].replace('\n', ' ').replace('\r', '')
+                
+                alert = create_alert(
+                    alert_type='MaliciousCommand',
+                    severity='high',
+                    ip_src=ip_src,
+                    ip_dst=ip_dst,
+                    port_dst=port_dst,
+                    details=f"Detected: {description} - Payload: '{payload_preview}...'"
+                )
+                
+                state.alerted_ips[ip_src]['malicious_command'] = current_time
+                state.stats['malicious_commands_detected'] += 1
+                
+                return alert
+                
+    except Exception as e:
+        # Silently ignore decode errors
+        pass
+    
+    return None
+
+
+def detect_active_session(packet):
+    """
+    Detect active sessions on the honeypot
+    """
+    if not (IP in packet and TCP in packet):
+        return None
+    
+    ip_src = packet[IP].src
+    ip_dst = packet[IP].dst
+    port_dst = packet[TCP].dport
+    current_time = time.time()
+    
+    # Only monitor our ports
+    if port_dst not in CONFIG['ALL_MONITORED_PORTS']:
+        return None
+    
+    # Check for established connection (ACK flag without SYN)
+    if (packet[TCP].flags & 0x10) and not (packet[TCP].flags & 0x02):  # ACK without SYN
+        session_key = (ip_src, port_dst)
+        
+        # Only alert for new sessions
+        if session_key not in state.active_sessions:
+            state.active_sessions[session_key] = current_time
+            
+            last_alert_time = state.alerted_ips[ip_src]['active_session']
+            if current_time - last_alert_time < 5:  # Alert every 5 seconds for new sessions
+                return None
+            
+            service = 'SSH' if port_dst in CONFIG['SSH_PORTS'] else 'Telnet'
+            
+            alert = create_alert(
+                alert_type='ActiveSession',
+                severity='high',
+                ip_src=ip_src,
+                ip_dst=ip_dst,
+                port_dst=port_dst,
+                details=f"Active {service} session established on port {port_dst}"
+            )
+            
+            state.alerted_ips[ip_src]['active_session'] = current_time
+            state.stats['active_sessions_detected'] += 1
+            
+            return alert
+        else:
+            # Update last activity
+            state.active_sessions[session_key] = current_time
+    
+    # Clean up inactive sessions
+    inactive_sessions = [
+        key for key, last_time in state.active_sessions.items()
+        if current_time - last_time > CONFIG['ACTIVE_SESSION_TIMEOUT']
+    ]
+    for key in inactive_sessions:
+        del state.active_sessions[key]
+    
+    return None
+
+
 def detect_portscan(packet):
-    """Detect port scanning activity"""
+    """
+    Detect port scanning activity
+    """
     if not (IP in packet and TCP in packet):
         return None
     
@@ -189,17 +580,23 @@ def detect_portscan(packet):
     # Check if threshold exceeded
     unique_ports = len(state.portscan_attempts[ip_src])
     if unique_ports >= CONFIG['PORTSCAN_LIMIT']:
+        last_alert_time = state.alerted_ips[ip_src]['portscan']
+        if current_time - last_alert_time < 60:
+            return None
+        
         alert = create_alert(
-            alert_type='PORTSCAN',
+            alert_type='PortScan',
+            severity='warning',
             ip_src=ip_src,
             ip_dst=packet[IP].dst,
             port_dst=port_dst,
-            details=f"{unique_ports} unique ports scanned in {CONFIG['PORTSCAN_WINDOW']}s"
+            details=f"{unique_ports} unique ports scanned in {CONFIG['PORTSCAN_WINDOW']}s (threshold: {CONFIG['PORTSCAN_LIMIT']})"
         )
         
         # Reset
         state.portscan_attempts[ip_src] = set()
         state.portscan_timestamps[ip_src] = []
+        state.alerted_ips[ip_src]['portscan'] = current_time
         state.blacklist[ip_src] = current_time + 300
         state.stats['portscan_detected'] += 1
         
@@ -208,19 +605,28 @@ def detect_portscan(packet):
     return None
 
 
-def create_alert(alert_type, ip_src, ip_dst, port_dst, details):
+def create_alert(alert_type, severity, ip_src, ip_dst, port_dst, details):
     """Create a standardized alert dictionary"""
     alert = {
         'timestamp': datetime.now().isoformat(),
         'type': alert_type,
+        'severity': severity,
         'source_ip': ip_src,
         'destination_ip': ip_dst,
         'destination_port': port_dst,
         'details': details
     }
     
+    # Format log message
+    severity_emoji = {
+        'warning': '⚠️',
+        'high': '🔴',
+        'critical': '🚨'
+    }
+    emoji = severity_emoji.get(severity, '⚠️')
+    
     # Log alert
-    logger.warning(f"🚨 ALERT: {alert_type} from {ip_src} - {details}")
+    logger.warning(f"{emoji} ALERT [{severity.upper()}]: {alert_type} from {ip_src} - {details}")
     
     # Store in statistics
     state.stats['alerts'].append(alert)
@@ -238,21 +644,50 @@ def create_alert(alert_type, ip_src, ip_dst, port_dst, details):
 def save_stats():
     """Periodically save statistics to file"""
     try:
+        # Count current tracking data
+        ssh_tracking = sum(len(v) for v in state.ssh_bruteforce_attempts.values())
+        telnet_tracking = sum(len(v) for v in state.telnet_bruteforce_attempts.values())
+        
         stats_data = {
             'timestamp': datetime.now().isoformat(),
             'uptime_seconds': (datetime.now() - datetime.fromisoformat(state.stats['start_time'])).total_seconds(),
+            'active_sessions_count': len(state.active_sessions),
+            'blacklisted_ips': len(state.blacklist),
+            'currently_tracking': {
+                'ssh_attempts': ssh_tracking,
+                'telnet_attempts': telnet_tracking,
+                'unique_ips_ssh': len(state.ssh_bruteforce_attempts),
+                'unique_ips_telnet': len(state.telnet_bruteforce_attempts)
+            },
             'statistics': {
                 'total_packets': state.stats['total_packets'],
-                'bruteforce_detected': state.stats['bruteforce_detected'],
-                'dos_detected': state.stats['dos_detected'],
+                'ssh_bruteforce_detected': state.stats['ssh_bruteforce_detected'],
+                'telnet_bruteforce_detected': state.stats['telnet_bruteforce_detected'],
+                'bruteforce_volume_detected': state.stats['bruteforce_volume_detected'],
+                'syn_flood_detected': state.stats['syn_flood_detected'],
+                'icmp_flood_detected': state.stats['icmp_flood_detected'],
+                'connection_spam_detected': state.stats['connection_spam_detected'],
+                'malicious_commands_detected': state.stats['malicious_commands_detected'],
+                'active_sessions_detected': state.stats['active_sessions_detected'],
                 'portscan_detected': state.stats['portscan_detected'],
                 'total_alerts': len(state.stats['alerts'])
             },
-            'recent_alerts': state.stats['alerts'][-20:]  # Last 20 alerts
+            'detection_thresholds': {
+                'ssh_bruteforce_1m': CONFIG['SSH_BRUTEFORCE_LIMIT'],
+                'telnet_bruteforce_1m': CONFIG['TELNET_BRUTEFORCE_LIMIT'],
+                'bruteforce_5m': CONFIG['BRUTEFORCE_VOLUME_LIMIT'],
+                'syn_flood': CONFIG['SYN_FLOOD_LIMIT'],
+                'icmp_flood': CONFIG['ICMP_FLOOD_LIMIT'],
+                'connection_spam': CONFIG['CONNECTION_SPAM_LIMIT'],
+                'portscan_ports': CONFIG['PORTSCAN_LIMIT']
+            },
+            'recent_alerts': state.stats['alerts'][-20:]
         }
         
         with open(CONFIG['STATS_FILE'], 'w') as f:
             json.dump(stats_data, f, indent=2)
+            
+        logger.info(f"📊 Stats saved - Active sessions: {len(state.active_sessions)}, Total alerts: {len(state.stats['alerts'])}, SSH tracking: {ssh_tracking}, Telnet tracking: {telnet_tracking}")
     except Exception as e:
         logger.error(f"Failed to save stats: {e}")
 
@@ -263,24 +698,59 @@ def packet_handler(packet):
     """Main packet processing function"""
     state.stats['total_packets'] += 1
     
-    # Check if source IP is blacklisted
+    # Don't blacklist - we want to detect all attacks continuously
+    # The attack script keeps running, we should keep detecting
     if IP in packet:
         ip_src = packet[IP].src
+        # Clean expired blacklist entries but don't block packets
         if ip_src in state.blacklist:
-            if time.time() < state.blacklist[ip_src]:
-                # Still blacklisted, ignore packet
-                return
-            else:
-                # Blacklist expired
+            if time.time() >= state.blacklist[ip_src]:
                 del state.blacklist[ip_src]
+                logger.info(f"🔓 IP {ip_src} removed from blacklist")
     
-    # Run all detection functions
+    # Run all detection functions - don't stop after first alert
     try:
-        alert = detect_bruteforce(packet)
-        if not alert:
-            alert = detect_dos(packet)
-        if not alert:
-            alert = detect_portscan(packet)
+        alerts = []
+        
+        # Critical attacks
+        alert = detect_syn_flood(packet)
+        if alert:
+            alerts.append(alert)
+            
+        alert = detect_icmp_flood(packet)
+        if alert:
+            alerts.append(alert)
+            
+        alert = detect_connection_spam(packet)
+        if alert:
+            alerts.append(alert)
+        
+        # Brute force attacks
+        alert = detect_ssh_bruteforce(packet)
+        if alert:
+            alerts.append(alert)
+            
+        alert = detect_telnet_bruteforce(packet)
+        if alert:
+            alerts.append(alert)
+            
+        alert = detect_bruteforce_volume(packet)
+        if alert:
+            alerts.append(alert)
+        
+        # Malicious activity
+        alert = detect_malicious_commands(packet)
+        if alert:
+            alerts.append(alert)
+            
+        alert = detect_active_session(packet)
+        if alert:
+            alerts.append(alert)
+        
+        # Reconnaissance
+        alert = detect_portscan(packet)
+        if alert:
+            alerts.append(alert)
         
         # Save stats every 60 seconds
         current_time = time.time()
@@ -289,7 +759,7 @@ def packet_handler(packet):
             state.last_stats_save = current_time
             
     except Exception as e:
-        logger.error(f"Error in packet processing: {e}")
+        logger.error(f"Error in packet processing: {e}", exc_info=True)
 
 
 # ============== MAIN PROGRAM ==============
@@ -300,16 +770,24 @@ def print_banner():
 ╔═══════════════════════════════════════════════════════════╗
 ║           NIDS - Network Intrusion Detection System      ║
 ║                   🛡️  Cowrie Honeypot                    ║
-║                    Docker Version                         ║
+║                  Enhanced Detection Suite                ║
 ╚═══════════════════════════════════════════════════════════╝
     """
     print(banner)
     print(f"[*] Interface: {CONFIG['INTERFACE']}")
-    print(f"[*] Monitoring ports: {CONFIG['MONITORED_PORTS']}")
-    print(f"[*] Brute force threshold: {CONFIG['BRUTEFORCE_LIMIT']} attempts/{CONFIG['BRUTEFORCE_WINDOW']}s")
-    print(f"[*] DoS threshold: {CONFIG['DOS_LIMIT']} packets/{CONFIG['DOS_WINDOW']}s")
-    print(f"[*] Port scan threshold: {CONFIG['PORTSCAN_LIMIT']} ports/{CONFIG['PORTSCAN_WINDOW']}s")
-    print(f"[*] Log file: {CONFIG['LOG_FILE']}")
+    print(f"[*] SSH Ports: {CONFIG['SSH_PORTS']}")
+    print(f"[*] Telnet Ports: {CONFIG['TELNET_PORTS']}")
+    print("\n🎯 Detection Capabilities:")
+    print(f"    1. SSH Brute Force      : >{CONFIG['SSH_BRUTEFORCE_LIMIT']} attempts/minute")
+    print(f"    2. Telnet Brute Force   : >{CONFIG['TELNET_BRUTEFORCE_LIMIT']} attempts/minute")
+    print(f"    3. Brute Force Volume   : >{CONFIG['BRUTEFORCE_VOLUME_LIMIT']} attempts/5min")
+    print(f"    4. TCP SYN Flood        : {CONFIG['SYN_FLOOD_LIMIT']} packets/{CONFIG['SYN_FLOOD_WINDOW']}s")
+    print(f"    5. ICMP Flood           : {CONFIG['ICMP_FLOOD_LIMIT']} packets/{CONFIG['ICMP_FLOOD_WINDOW']}s")
+    print(f"    6. Connection Spam      : {CONFIG['CONNECTION_SPAM_LIMIT']} connections/{CONFIG['CONNECTION_SPAM_WINDOW']}s")
+    print(f"    7. Malicious Commands   : Pattern matching in payloads")
+    print(f"    8. Active Sessions      : Real-time session tracking")
+    print(f"    9. Port Scanning        : {CONFIG['PORTSCAN_LIMIT']} ports/{CONFIG['PORTSCAN_WINDOW']}s")
+    print(f"\n[*] Log file: {CONFIG['LOG_FILE']}")
     print(f"[*] Stats file: {CONFIG['STATS_FILE']}")
     print("="*60 + "\n")
 
@@ -317,17 +795,17 @@ def print_banner():
 def main():
     """Main function"""
     print_banner()
-    logger.info("NIDS started successfully in Docker container")
+    logger.info("✅ NIDS started successfully")
     
     try:
         logger.info("🔍 Starting packet capture...")
-        logger.info("Container will run continuously. Use 'docker stop nids' to stop\n")
+        logger.info("📡 Monitoring all attack vectors\n")
         
         # Start packet sniffing
         sniff(
             iface=CONFIG['INTERFACE'],
             prn=packet_handler,
-            store=0  # Don't store packets in memory
+            store=0
         )
         
     except KeyboardInterrupt:
@@ -336,7 +814,7 @@ def main():
         logger.info(f"Final statistics saved to {CONFIG['STATS_FILE']}")
         
     except Exception as e:
-        logger.error(f"Fatal error: {e}")
+        logger.error(f"Fatal error: {e}", exc_info=True)
         save_stats()
         sys.exit(1)
 
