@@ -75,17 +75,17 @@
         {
           "expr": "sum(rate(cowrie_sessions_total[30s])) * 60",
           "refId": "A",
-          "legendFormat": "Connexions/min"
+          "legendFormat": "Connexions/min (telnet)"
         },
         {
-          "expr": "sum(rate(cowrie_login_attempts_total[30s])) * 60",
+          "expr": "sum(rate(cowrie_login_attempts_total{protocol='telnet'}[30s])) * 60",
           "refId": "B",
-          "legendFormat": "Tentatives login/min"
+          "legendFormat": "Tentatives login/min (telnet)"
         },
         {
           "expr": "sum(rate(cowrie_command_total[30s])) * 60",
           "refId": "C",
-          "legendFormat": "Commandes/min"
+          "legendFormat": "Commandes/min (telnet)"
         }
       ],
       "options": {
@@ -420,6 +420,54 @@
             ]
           }
         ]
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Activité en Direct (ssh)",
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 16},
+      "targets": [
+        {
+          "expr": "sum(rate(cowrie_sessions_total[30s])) * 60",
+          "refId": "A",
+          "legendFormat": "Connexions/min (ssh)"
+        },
+        {
+          "expr": "sum(rate(cowrie_login_attempts_total{protocol='ssh'}[30s])) * 60",
+          "refId": "B",
+          "legendFormat": "Tentatives login/min (ssh)"
+        },
+        {
+          "expr": "sum(rate(cowrie_command_total[30s])) * 60",
+          "refId": "C",
+          "legendFormat": "Commandes/min (ssh)"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 30,
+            "lineWidth": 3,
+            "pointSize": 5,
+            "showPoints": "auto"
+          },
+          "unit": "cpm"
+        }
       }
     }
   ]

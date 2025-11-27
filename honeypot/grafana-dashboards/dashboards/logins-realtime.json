@@ -1,0 +1,91 @@
+{
+  "title": "Logins - Monitoring en Temps Réel",
+  "uid": "logins-realtime",
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-5m",
+    "to": "now"
+  },
+  "tags": ["cowrie", "realtime", "live", "logins"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Connexions SSH en direct (dernières 5 minutes)",
+      "gridPos": {"h": 10, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {
+          "expr": "sum(rate(cowrie_sessions_total{transport=\"ssh\"}[30s])) * 60",
+          "refId": "A",
+          "legendFormat": "Connexions/min (ssh)"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 30,
+            "lineWidth": 3,
+            "pointSize": 5,
+            "showPoints": "auto"
+          },
+          "unit": "cpm"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Connexions Telnet en direct (dernières 5 minutes)",
+      "gridPos": {"h": 10, "w": 12, "x": 12, "y": 0},
+      "targets": [
+        {
+          "expr": "sum(rate(cowrie_sessions_total{transport=\"telnet\"}[30s])) * 60",
+          "refId": "A",
+          "legendFormat": "Connexions/min (telnet)"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 30,
+            "lineWidth": 3,
+            "pointSize": 5,
+            "showPoints": "auto"
+          },
+          "unit": "cpm"
+        }
+      }
+    }
+  ]
+}
