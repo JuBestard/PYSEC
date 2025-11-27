@@ -1,54 +1,96 @@
 version: '3.8'
+
 services:
+  # ========== COWRIE HONEYPOT ==========
   cowrie:
     image: cowrie/cowrie:latest
     container_name: cowrie
+    hostname: honeypot
+    ports:
+      - "2222:2222"      # SSH honeypot
+      - "2223:2223"      # Telnet honeypot
+      - "9000:9000"      # Prometheus metrics (natif Cowrie)
     volumes:
-      - ./cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg  # Ajouter ce volume
+      - ./cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
+      - cowrie-logs:/cowrie/cowrie-git/var/log/cowrie
+      - cowrie-downloads:/cowrie/cowrie-git/var/lib/cowrie/downloads
     environment:
       - COWRIE_OUTPUT_PROMETHEUS_ENABLED=yes
       - COWRIE_OUTPUT_PROMETHEUS_PORT=9000
-    ports:
-      - "2222:2222"      # SSH honeypot
-      - "2223:2223"      # Telnet honeypot (éviter le port 23 qui nécessite root)
-      - "9000:9000"      # Prometheus metrics endpoint
     networks:
       - cowrie-net
+    restart: unless-stopped
 
+  # ========== PROMETHEUS ==========
   prometheus:
     image: prom/prometheus:latest
     container_name: prometheus
+    ports:
+      - "9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
       - '--web.enable-lifecycle'
-    ports:
-      - "9090:9090"
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
     depends_on:
       - cowrie
     networks:
       - cowrie-net
+    restart: unless-stopped
 
+  # ========== GRAFANA ==========
   grafana:
     image: grafana/grafana:latest
     container_name: grafana
     ports:
       - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana-provisioning:/etc/grafana/provisioning:ro
     environment:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
-    volumes:
-      - grafana-storage:/var/lib/grafana
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_INSTALL_PLUGINS=
     depends_on:
       - prometheus
     networks:
       - cowrie-net
+    restart: unless-stopped
+
+  # ========== NODE EXPORTER (optionnel - métriques système) ==========
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    ports:
+      - "9100:9100"
+    networks:
+      - cowrie-net
+    restart: unless-stopped
 
 networks:
   cowrie-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.25.0.0/16
 
 volumes:
-  grafana-storage:
+  prometheus-data:
+  grafana-data:
+  cowrie-logs:
+  cowrie-downloads:

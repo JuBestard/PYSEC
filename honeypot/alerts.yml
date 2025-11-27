@@ -1,0 +1,63 @@
+groups:
+  - name: cowrie_attacks
+    interval: 30s
+    rules:
+      # Bruteforce détecté
+      - alert: SSHBruteForce
+        expr: rate(cowrie_login_attempts_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Bruteforce SSH détecté"
+          description: "Plus de 10 tentatives/min"
+
+      # Session active (quelqu'un est connecté!)
+      - alert: ActiveSession
+        expr: cowrie_sessions_active > 0
+        for: 30s
+        labels:
+          severity: high
+        annotations:
+          summary: "⚠️ Session active sur le honeypot"
+          description: "{{ $value }} session(s) active(s)"
+
+      # Commande exécutée
+      - alert: CommandExecuted
+        expr: increase(cowrie_command_total[5m]) > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Commande exécutée"
+          description: "{{ $value }} commande(s) dans les 5 dernières minutes"
+
+      # Téléchargement
+      - alert: FileDownloaded
+        expr: increase(cowrie_file_download_bytes_total[5m]) > 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "🔴 Téléchargement détecté"
+          description: "{{ $value }} bytes téléchargés"
+
+      # Nouvelles IPs
+      - alert: NewIPsSeen
+        expr: increase(cowrie_source_ip_cardinality[1h]) > 5
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "Nouvelles IPs détectées"
+          description: "{{ $value }} nouvelles IPs dans la dernière heure"
+
+      # Attaque DoS suspectée
+      - alert: HighConnectionRate
+        expr: rate(cowrie_sessions_total[1m]) > 20
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Taux de connexion anormal"
+          description: "{{ $value }} sessions/seconde"

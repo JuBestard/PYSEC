@@ -1,8 +1,35 @@
+# prometheus.yml - Configuration pour monitorer Cowrie
+
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
+  external_labels:
+    monitor: 'cowrie-honeypot'
 
+# Règles d'alerte
+rule_files:
+  - '/etc/prometheus/alerts.yml'
+
+# Configuration des scrapes
 scrape_configs:
+  # Métriques Prometheus lui-même
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Métriques Cowrie via l'exporteur
   - job_name: 'cowrie'
     static_configs:
-      - targets: ['cowrie:9000']  # Utiliser le port 9000
+      - targets: ['cowrie:9000']  # Port de l'exporteur Cowrie
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'cowrie_.*'
+        action: keep
+
+  # Node exporter pour métriques système
+  - job_name: 'node'
+    static_configs:
+      - targets: ['node-exporter:9100']
+
+
+
