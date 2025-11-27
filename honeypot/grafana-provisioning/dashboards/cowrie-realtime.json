@@ -1,0 +1,392 @@
+{
+  "title": "Cowrie - Monitoring en Temps Réel",
+  "uid": "cowrie-realtime",
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-5m",
+    "to": "now"
+  },
+  "tags": ["cowrie", "realtime", "live"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "ÉTAT DU SYSTÈME",
+      "gridPos": {"h": 6, "w": 24, "x": 0, "y": 0},
+      "targets": [
+        {
+          "expr": "cowrie_sessions_active",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"]
+        },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"value": 0, "color": "green"},
+              {"value": 1, "color": "red"}
+            ]
+          },
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {"text": "AUCUNE INTRUSION", "color": "green"},
+                "1": {"text": "INTRUSION DÉTECTÉE", "color": "red"}
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 2,
+                "to": 999,
+                "result": {"text": "ATTAQUE MASSIVE", "color": "dark-red"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Activité en Direct (dernières 5 minutes)",
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 6},
+      "targets": [
+        {
+          "expr": "sum(rate(cowrie_sessions_total[30s])) * 60",
+          "refId": "A",
+          "legendFormat": "Connexions/min"
+        },
+        {
+          "expr": "sum(rate(cowrie_login_attempts_total[30s])) * 60",
+          "refId": "B",
+          "legendFormat": "Tentatives login/min"
+        },
+        {
+          "expr": "sum(rate(cowrie_command_total[30s])) * 60",
+          "refId": "C",
+          "legendFormat": "Commandes/min"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 30,
+            "lineWidth": 3,
+            "pointSize": 5,
+            "showPoints": "auto"
+          },
+          "unit": "cpm"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "logs",
+      "title": "Dernières Alertes en Direct",
+      "gridPos": {"h": 10, "w": 12, "x": 0, "y": 16},
+      "targets": [
+        {
+          "expr": "{job=\"cowrie\"}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": true,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Activité des 30 Dernières Secondes",
+      "gridPos": {"h": 10, "w": 12, "x": 12, "y": 16},
+      "targets": [
+        {
+          "expr": "topk(10, sum by (username) (increase(cowrie_login_attempts_total[30s])))",
+          "refId": "A",
+          "format": "table",
+          "instant": true
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Value",
+            "desc": true
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "username"},
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "👤 Utilisateur"
+              }
+            ]
+          },
+          {
+            "matcher": {"id": "byName", "options": "Value"},
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Tentatives (30s)"
+              },
+              {
+                "id": "custom.displayMode",
+                "value": "lcd-gauge"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "continuous-GrYlRd"
+                }
+              },
+              {
+                "id": "max",
+                "value": 10
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "type": "gauge",
+      "title": "Intensité de l'Attaque",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 26},
+      "targets": [
+        {
+          "expr": "sum(rate(cowrie_login_attempts_total[1m])) * 60",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "orientation": "auto",
+        "showThresholdLabels": true,
+        "showThresholdMarkers": true
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"value": 0, "color": "green"},
+              {"value": 5, "color": "yellow"},
+              {"value": 10, "color": "orange"},
+              {"value": 20, "color": "red"}
+            ]
+          },
+          "unit": "cpm",
+          "min": 0,
+          "max": 50
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "⚡ Événements/Seconde",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 26},
+      "targets": [
+        {
+          "expr": "sum(rate(cowrie_sessions_total[10s]))",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"]
+        },
+        "orientation": "auto",
+        "textMode": "value_and_name",
+        "colorMode": "background",
+        "graphMode": "area"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"value": 0, "color": "green"},
+              {"value": 0.5, "color": "yellow"},
+              {"value": 1, "color": "orange"},
+              {"value": 2, "color": "red"}
+            ]
+          },
+          "unit": "ops",
+          "decimals": 2
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Alertes Actives",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 26},
+      "targets": [
+        {
+          "expr": "count(ALERTS{alertstate=\"firing\"})",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"]
+        },
+        "orientation": "auto",
+        "textMode": "value_and_name",
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"value": 0, "color": "green"},
+              {"value": 1, "color": "yellow"},
+              {"value": 3, "color": "orange"},
+              {"value": 5, "color": "red"}
+            ]
+          },
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {"text": "0"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Dernières Commandes Exécutées (Temps Réel)",
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 34},
+      "targets": [
+        {
+          "expr": "topk(20, sum by (command) (increase(cowrie_command_total[1m])))",
+          "refId": "A",
+          "format": "table",
+          "instant": true
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Value",
+            "desc": true
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "command"},
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Commande"
+              },
+              {
+                "id": "custom.width",
+                "value": 600
+              }
+            ]
+          },
+          {
+            "matcher": {"id": "byName", "options": "Value"},
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Exécutions (dernière minute)"
+              },
+              {
+                "id": "custom.displayMode",
+                "value": "color-background"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "continuous-RdYlGn",
+                  "reverse": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -32,7 +32,7 @@ groups:
           severity: high
           type: active_connection
         annotations:
-          summary: "⚠️ Session active sur le honeypot"
+          summary: "Session active sur le honeypot"
           description: "{{ $value }} session(s) actuellement active(s)"
 
       # ========== COMMANDE EXÉCUTÉE ==========
