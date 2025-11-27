@@ -12,6 +12,7 @@ WORKDIR /app
 # Install Python dependencies
 RUN pip install --no-cache-dir \
     scapy==2.5.0 \
+    cryptography \
     pytz
 
 # Copy the NIDS script
