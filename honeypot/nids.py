@@ -5,6 +5,11 @@ Docker-optimized version
 Detects: SSH/Telnet Brute force, Malicious commands, TCP SYN Flood, ICMP Flood, Connection Spam
 """
 
+from email.mime.application import MIMEApplication
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from cryptography.fernet import Fernet
+import smtplib
 from scapy.all import sniff, IP, TCP, ICMP, Raw
 from collections import defaultdict
 import time
@@ -757,10 +762,51 @@ def packet_handler(packet):
         if current_time - state.last_stats_save >= 60:
             save_stats()
             state.last_stats_save = current_time
+
+        if len(alerts) > 0:
+            envoyer_email_gmail()
             
     except Exception as e:
         logger.error(f"Error in packet processing: {e}", exc_info=True)
 
+def envoyer_email_gmail():
+    expediteur = os.getenv('MAIL_ADDRESS')
+    mot_de_passe = os.getenv('MAIL_PASSWORD')
+    cle_chiffrement = os.getenv('CIPHER_KEY')
+    destinataire = "mathias.filliol@epita.fr"
+    body = "Veuillez trouver ci-joint le rapport du NIDS."
+    serveur_smtp = "smtp.gmail.com"
+    port = 587
+
+    email = MIMEMultipart()
+    email['From'] = expediteur
+    email['To'] = destinataire
+    email['Subject'] = "Rapport NIDS"
+    email.attach(MIMEText(body, 'plain'))
+
+    filename = CONFIG['LOG_FILE']
+    content = chiffrer_bytes(filename, cle_chiffrement)
+    part = MIMEApplication(content, Name=filename)
+    part['Content-Disposition'] = f'attachment; filename="{filename}"'
+    email.attach(part)
+
+    try:
+        with smtplib.SMTP(serveur_smtp, port) as serveur:
+            serveur.starttls()
+            serveur.login(expediteur, mot_de_passe)
+            serveur.send_message(email)
+        print("Email envoyé avec succès!")
+    except Exception as e:
+        print(f"Erreur: {e}")
+
+def chiffrer_bytes(filename, key):
+    """Chiffre le contenu d'un fichier en bytes."""
+    fernet = Fernet(key)
+    with open(filename, 'rb') as file:
+        original = file.read()
+        print("ORIGINAL" + str(original))
+    encrypted = fernet.encrypt(original)
+    return encrypted
 
 # ============== MAIN PROGRAM ==============
 
