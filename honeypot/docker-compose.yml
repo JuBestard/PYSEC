@@ -38,6 +38,9 @@ services:
     restart: unless-stopped
     environment:
       - PYTHONUNBUFFERED=1
+      - MAIL_ADDRESS=${MAIL_ADDRESS}
+      - MAIL_PASSWORD=${MAIL_PASSWORD}
+      - CIPHER_KEY=${CIPHER_KEY}
 
   # ========== PROMETHEUS ==========
   prometheus:

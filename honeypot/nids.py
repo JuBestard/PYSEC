@@ -772,11 +772,17 @@ def packet_handler(packet):
 def envoyer_email_gmail():
     expediteur = os.getenv('MAIL_ADDRESS')
     mot_de_passe = os.getenv('MAIL_PASSWORD')
-    cle_chiffrement = os.getenv('CIPHER_KEY')
+    # Read cipher key from env and convert to bytes
+    cle_chiffrement = os.getenv('CIPHER_KEY').encode('utf-8')
     destinataire = "mathias.filliol@epita.fr"
     body = "Veuillez trouver ci-joint le rapport du NIDS."
     serveur_smtp = "smtp.gmail.com"
     port = 587
+
+    # Validate required environment variables
+    if not expediteur or not mot_de_passe or not cle_chiffrement:
+        logger.error("Missing required environment variables: MAIL_ADDRESS, MAIL_PASSWORD, or CIPHER_KEY")
+        return
 
     email = MIMEMultipart()
     email['From'] = expediteur
