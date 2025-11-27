@@ -1,0 +1,30 @@
+FROM python:3.11-slim@sha256:193fdd0bbcb3d2ae612bd6cc3548d2f7c78d65b549fcaa8af75624c47474444d
+
+# Install system dependencies for scapy
+RUN apt-get update && apt-get install -y \
+    tcpdump \
+    libpcap-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set working directory
+WORKDIR /app
+
+# Install Python dependencies
+RUN pip install --no-cache-dir \
+    scapy==2.5.0 \
+    pytz
+
+# Copy the NIDS script
+COPY nids.py /app/nids.py
+
+# Make script executable
+RUN chmod +x /app/nids.py
+
+# Create directories for logs and reports
+RUN mkdir -p /app/logs
+
+# Run as root (required for packet sniffing)
+USER root
+
+# Command to run the NIDS
+CMD ["python", "-u", "/app/nids.py"]

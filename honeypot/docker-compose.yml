@@ -19,6 +19,26 @@ services:
       - cowrie-net
     restart: unless-stopped
 
+  # ========== NIDS (Network Intrusion Detection System) ==========
+  nids:
+    build:
+      context: .
+      dockerfile: Dockerfile.nids
+    container_name: nids
+    network_mode: "service:cowrie"  # Share network namespace with cowrie
+    volumes:
+      - ./nids.py:/app/nids.py:ro
+      - nids-logs:/app/logs
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    privileged: true  # Required for packet sniffing
+    depends_on:
+      - cowrie
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+
   # ========== PROMETHEUS ==========
   prometheus:
     image: prom/prometheus@sha256:49214755b6153f90a597adcbff0252cc61069f8ab69ce8411285cd4a560e8038
@@ -51,12 +71,11 @@ services:
     volumes:
       - grafana-data:/var/lib/grafana
       - ./grafana-provisioning:/etc/grafana/provisioning:ro
-      - ./grafana-dashboards:/var/lib/grafana/dashboards:ro
     environment:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_PATHS_PROVISIONING=/etc/grafana/provisioning
+      - GF_INSTALL_PLUGINS=
     depends_on:
       - prometheus
     networks:
@@ -84,12 +103,10 @@ services:
 networks:
   cowrie-net:
     driver: bridge
-    ipam:
-      config:
-        - subnet: 172.25.0.0/16
 
 volumes:
   prometheus-data:
   grafana-data:
   cowrie-logs:
   cowrie-downloads:
+  nids-logs:
